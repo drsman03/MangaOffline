@@ -2,7 +2,6 @@ package com.app.manga.pipeline
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.net.Uri
 import android.os.SystemClock
 import com.app.manga.image.ImagePreprocessor
 import com.app.manga.llm.LocalLlmEngine
@@ -18,15 +17,17 @@ import com.app.manga.onnx.OnnxDetectorEngine
 import com.app.manga.onnx.OnnxOcrEngine
 import com.app.manga.render.TextCleanerAndRenderer
 import com.app.manga.storage.ModelStorageManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 
 /**
  * Orkestrator pipeline terjemahan 100% offline dengan manajemen memori SEKUENSIAL ketat:
- * 1. Load & resize gambar (maks 1280 px)
+ * 1. Baca & resize file lokal active_page.img (maks 1280 px)
  * 2. Load Detector ONNX -> Deteksi -> close() -> hint GC
  * 3. Load OCR ONNX -> Baca teks -> close() -> hint GC
  * 4. Load LLM GGUF (llama.cpp) -> Batch Translate -> unload() -> hint GC
@@ -40,12 +41,16 @@ class MangaTranslationPipeline(
 ) {
 
     suspend fun run(
-        imageUri: Uri,
+        imageFile: File,
         config: PipelineConfig,
         onProgress: (PipelineProgress) -> Unit
     ): Result<PipelineOutput> = withContext(Dispatchers.Default) {
-        runCatching {
+        try {
             val startedAt = SystemClock.elapsedRealtime()
+
+            if (!imageFile.exists() || !imageFile.isFile || imageFile.length() <= 0L) {
+                throw IOException("File halaman aktif (active_page.img) belum tersedia atau kosong.")
+            }
 
             val detectorFile = storageManager.getModelFile(ImportedModelKind.DETECTOR_ONNX)
                 ?: throw IOException("Model deteksi teks (.onnx) belum diimpor.")
@@ -61,18 +66,17 @@ class MangaTranslationPipeline(
             var renderedBitmap: Bitmap? = null
 
             try {
-                // TAHAP 1: Muat dan batasi resolusi gambar (maks 1280 px)
+                // TAHAP 1: Muat dan batasi resolusi gambar dari file lokal (maks 1280 px)
                 currentCoroutineContext().ensureActive()
                 onProgress(
                     PipelineProgress(
                         stage = PipelineStage.LOADING_IMAGE,
-                        message = "Memperkecil halaman manga (maks ${config.maxImageSidePx} px)...",
+                        message = "Membaca file lokal & memperkecil halaman (maks ${config.maxImageSidePx} px)...",
                         fraction = 0.08f
                     )
                 )
-                val decodedPage = ImagePreprocessor.decodeAndConstrainPage(
-                    context = context,
-                    sourceUri = imageUri,
+                val decodedPage = ImagePreprocessor.decodeAndConstrainFile(
+                    imageFile = imageFile,
                     maxEdgePx = config.maxImageSidePx
                 )
                 workingBitmap = decodedPage
@@ -109,7 +113,6 @@ class MangaTranslationPipeline(
                         iouThreshold = config.detectorIouThreshold
                     )
                 }
-                // Detector sudah tertutup; beri petunjuk pembersihan sebelum memuat OCR
                 hintReleaseMemory()
 
                 if (detectedBoxes.isEmpty()) {
@@ -126,13 +129,15 @@ class MangaTranslationPipeline(
                             fraction = 1.0f
                         )
                     )
-                    return@runCatching PipelineOutput(
-                        previewFilePath = file.absolutePath,
-                        imageWidth = pageWidth,
-                        imageHeight = pageHeight,
-                        segments = emptyList(),
-                        elapsedMs = elapsed,
-                        usedCustomFont = false
+                    return@withContext Result.success(
+                        PipelineOutput(
+                            previewFilePath = file.absolutePath,
+                            imageWidth = pageWidth,
+                            imageHeight = pageHeight,
+                            segments = emptyList(),
+                            elapsedMs = elapsed,
+                            usedCustomFont = false
+                        )
                     )
                 }
 
@@ -167,7 +172,6 @@ class MangaTranslationPipeline(
                         }
                     )
                 }
-                // OCR sudah tertutup; semua objek ONNX session telah dilepas sebelum memuat LLM GGUF
                 hintReleaseMemory()
 
                 if (ocrSegments.isEmpty()) {
@@ -184,13 +188,15 @@ class MangaTranslationPipeline(
                             fraction = 1.0f
                         )
                     )
-                    return@runCatching PipelineOutput(
-                        previewFilePath = file.absolutePath,
-                        imageWidth = pageWidth,
-                        imageHeight = pageHeight,
-                        segments = emptyList(),
-                        elapsedMs = elapsed,
-                        usedCustomFont = false
+                    return@withContext Result.success(
+                        PipelineOutput(
+                            previewFilePath = file.absolutePath,
+                            imageWidth = pageWidth,
+                            imageHeight = pageHeight,
+                            segments = emptyList(),
+                            elapsedMs = elapsed,
+                            usedCustomFont = false
+                        )
                     )
                 }
 
@@ -218,6 +224,82 @@ class MangaTranslationPipeline(
                         targetLanguage = config.targetLanguage,
                         onBatchDone = { done, total ->
                             val ratio = if (total > 0) done.toFloat() / total.toFloat() else 1f
+                            onProgress(
+                                PipelineProgress(
+                                    stage = PipelineStage.TRANSLATING,
+                                    message = "Menerjemahkan dialog ($done/$total)...",
+                                    fraction = 0.66f + (0.20f * ratio)
+                                )
+                            )
+                        }
+                    )
+                }
+                hintReleaseMemory()
+
+                // TAHAP 5: Clean (tanpa AI inpainting) & Render (Canvas + StaticLayout)
+                currentCoroutineContext().ensureActive()
+                onProgress(
+                    PipelineProgress(
+                        stage = PipelineStage.CLEANING_AND_RENDERING,
+                        message = "Membersihkan teks asli & merender terjemahan...",
+                        fraction = 0.90f
+                    )
+                )
+
+                val renderOutcome = TextCleanerAndRenderer.cleanAndRenderPage(
+                    sourceBitmap = decodedPage,
+                    segments = translatedSegments,
+                    customFontFile = optionalFontFile,
+                    maskDilationPx = config.maskDilationPx,
+                    borderSamplePx = config.borderSamplePx
+                )
+                renderedBitmap = renderOutcome.renderedBitmap
+
+                ImagePreprocessor.releaseBitmap(workingBitmap)
+                workingBitmap = null
+
+                val savedPreview = ImagePreprocessor.writePreviewPng(
+                    context = context,
+                    bitmap = renderOutcome.renderedBitmap,
+                    outputFileName = "translated_latest.png"
+                )
+
+                val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                onProgress(
+                    PipelineProgress(
+                        stage = PipelineStage.COMPLETED,
+                        message = "Selesai menerjemahkan ${translatedSegments.size} balon teks.",
+                        detail = "${elapsedMs / 1000.0} detik",
+                        fraction = 1.0f
+                    )
+                )
+
+                Result.success(
+                    PipelineOutput(
+                        previewFilePath = savedPreview.absolutePath,
+                        imageWidth = pageWidth,
+                        imageHeight = pageHeight,
+                        segments = translatedSegments,
+                        elapsedMs = elapsedMs,
+                        usedCustomFont = renderOutcome.usedCustomFont
+                    )
+                )
+            } finally {
+                ImagePreprocessor.releaseBitmap(renderedBitmap)
+                ImagePreprocessor.releaseBitmap(workingBitmap)
+                hintReleaseMemory()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private fun hintReleaseMemory() {
+        System.gc()
+    }
+}    val ratio = if (total > 0) done.toFloat() / total.toFloat() else 1f
                             onProgress(
                                 PipelineProgress(
                                     stage = PipelineStage.TRANSLATING,
