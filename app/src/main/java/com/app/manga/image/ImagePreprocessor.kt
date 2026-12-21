@@ -2,10 +2,12 @@ package com.app.manga.image
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
@@ -19,56 +21,287 @@ import com.app.manga.model.SafetyLimits
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Penanganan bitmap hemat memori khusus HP RAM 4 GB.
- * Setiap halaman diperkecil sehingga sisi terpanjangnya maksimal 1280 px,
- * lalu bitmap perantara langsung di-recycle segera setelah dipakai.
+ * Penanganan file gambar lokal dan bitmap hemat memori khusus HP RAM 4 GB.
+ * Semua Uri dari picker langsung disalin satu kali ke cacheDir/active_page.img,
+ * sehingga pembacaan resolusi, pratinjau, dan pipeline tidak pernah membuka ulang Uri galeri.
  */
 object ImagePreprocessor {
 
-    suspend fun decodeAndConstrainPage(
+    const val ACTIVE_PAGE_TEMP_NAME: String = "active_page.tmp"
+    const val ACTIVE_PAGE_FILE_NAME: String = "active_page.img"
+    private const val COPY_BUFFER_BYTES: Int = 32 * 1024
+
+    fun getActivePageTempFile(context: Context): File {
+        return File(context.cacheDir, ACTIVE_PAGE_TEMP_NAME)
+    }
+
+    fun getActivePageFile(context: Context): File {
+        return File(context.cacheDir, ACTIVE_PAGE_FILE_NAME)
+    }
+
+    fun formatDiagnosticError(
+        throwable: Throwable,
+        uri: Uri?,
+        file: File?
+    ): String {
+        val bytes = try {
+            if (file != null && file.exists()) file.length() else 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        return "${throwable.javaClass.simpleName}: ${throwable.message} | scheme=${uri?.scheme} | bytes=$bytes"
+    }
+
+    /**
+     * Menyalin isi Uri dari picker ke cacheDir/active_page.tmp, memverifikasi ukuran > 0 byte,
+     * lalu memindahkannya/menimpanya secara atomik ke cacheDir/active_page.img.
+     */
+    suspend fun stageUriToActivePageFile(
         context: Context,
-        sourceUri: Uri,
+        sourceUri: Uri
+    ): File = withContext(Dispatchers.IO) {
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                sourceUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Throwable) {
+            // Abaikan: Photo Picker / beberapa DocumentsProvider menolak izin persisten.
+        }
+
+        val cacheDir = context.cacheDir
+        if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+            throw IOException("Direktori cache aplikasi tidak dapat dibuat.")
+        }
+
+        val tempFile = getActivePageTempFile(context)
+        val targetFile = getActivePageFile(context)
+
+        if (tempFile.exists()) {
+            tempFile.delete()
+        }
+
+        var copiedBytes = 0L
+        var streamError: Throwable? = null
+
+        // Percobaan utama: openInputStream(uri)
+        try {
+            val inputStream: InputStream? = context.contentResolver.openInputStream(sourceUri)
+            if (inputStream != null) {
+                inputStream.use { input ->
+                    copiedBytes = copyToFileWithFlush(input, tempFile)
+                }
+            } else {
+                streamError = IOException("openInputStream mengembalikan null.")
+            }
+        } catch (t: Throwable) {
+            streamError = t
+            copiedBytes = 0L
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
+        }
+
+        // Fallback: openFileDescriptor(uri, "r") jika openInputStream null atau gagal
+        if (copiedBytes <= 0L) {
+            var pfdError: Throwable? = null
+            try {
+                val pfd = context.contentResolver.openFileDescriptor(sourceUri, "r")
+                if (pfd != null) {
+                    pfd.use { descriptor ->
+                        FileInputStream(descriptor.fileDescriptor).use { input ->
+                            copiedBytes = copyToFileWithFlush(input, tempFile)
+                        }
+                    }
+                } else {
+                    pfdError = IOException("openFileDescriptor mengembalikan null.")
+                }
+            } catch (t: Throwable) {
+                pfdError = t
+                copiedBytes = 0L
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
+            }
+
+            if (copiedBytes <= 0L) {
+                val detailParts = buildList {
+                    streamError?.let { add("stream=${it.javaClass.simpleName}:${it.message}") }
+                    pfdError?.let { add("pfd=${it.javaClass.simpleName}:${it.message}") }
+                    if (isEmpty()) add("hasil salin 0 byte")
+                }.joinToString("; ")
+                throw IOException("Gagal menyalin gambar dari picker ($detailParts).", pfdError ?: streamError)
+            }
+        }
+
+        if (!tempFile.exists() || tempFile.length() <= 0L) {
+            throw IOException("File gambar sementara kosong (0 byte).")
+        }
+
+        // Pindahkan/timpa ke active_page.img
+        if (targetFile.exists()) {
+            targetFile.delete()
+        }
+        if (!tempFile.renameTo(targetFile)) {
+            FileInputStream(tempFile).use { input ->
+                copyToFileWithFlush(input, targetFile)
+            }
+            tempFile.delete()
+        }
+
+        if (!targetFile.exists() || targetFile.length() <= 0L) {
+            throw IOException("File lokal active_page.img gagal dibuat atau berukuran 0 byte.")
+        }
+
+        // Validasi header gambar langsung dari file lokal
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(targetFile.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IOException(
+                "Format gambar tidak dikenali atau file rusak (outWidth=${bounds.outWidth}, outHeight=${bounds.outHeight})."
+            )
+        }
+
+        targetFile
+    }
+
+    /**
+     * Membaca dan memperkecil gambar dari file lokal (misal active_page.img).
+     * API 28+ mencoba ImageDecoder terlebih dahulu (allocator SOFTWARE, immutable),
+     * dengan fallback penuh ke BitmapFactory jika ImageDecoder gagal.
+     */
+    suspend fun decodeAndConstrainFile(
+        imageFile: File,
         maxEdgePx: Int = SafetyLimits.MAX_IMAGE_SIDE_PX
     ): Bitmap = withContext(Dispatchers.IO) {
+        if (!imageFile.exists() || !imageFile.isFile || imageFile.length() <= 0L) {
+            throw IOException("File gambar lokal tidak tersedia atau kosong (${imageFile.name}).")
+        }
+
         val cappedEdge = maxEdgePx.coerceIn(320, SafetyLimits.MAX_IMAGE_SIDE_PX)
-        val exifFlag = fetchOrientationFlag(context, sourceUri)
 
         val dimProbe = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
-        context.contentResolver.openInputStream(sourceUri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, dimProbe)
-        } ?: throw IOException("Tidak dapat membuka gambar untuk membaca resolusi.")
-
+        BitmapFactory.decodeFile(imageFile.absolutePath, dimProbe)
         if (dimProbe.outWidth <= 0 || dimProbe.outHeight <= 0) {
-            throw IOException("Gambar tidak dapat dibaca atau formatnya rusak.")
+            throw IOException(
+                "Dimensi gambar tidak valid (outWidth=${dimProbe.outWidth}, outHeight=${dimProbe.outHeight}, bytes=${imageFile.length()})."
+            )
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decodedWithImageDecoder = try {
+                decodeFileWithImageDecoder(imageFile, cappedEdge)
+            } catch (_: Throwable) {
+                null
+            }
+            if (decodedWithImageDecoder != null) {
+                return@withContext decodedWithImageDecoder
+            }
+        }
+
+        decodeFileWithBitmapFactory(
+            imageFile = imageFile,
+            rawWidth = dimProbe.outWidth,
+            rawHeight = dimProbe.outHeight,
+            cappedEdge = cappedEdge
+        )
+    }
+
+    private fun copyToFileWithFlush(input: InputStream, destFile: File): Long {
+        var total = 0L
+        FileOutputStream(destFile).use { output ->
+            val buffer = ByteArray(COPY_BUFFER_BYTES)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+                total += read
+            }
+            output.flush()
+            output.fd.sync()
+        }
+        return total
+    }
+
+    private fun decodeFileWithImageDecoder(
+        imageFile: File,
+        cappedEdge: Int
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val source = ImageDecoder.createSource(imageFile)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = false
+
+            val srcW = info.size.width
+            val srcH = info.size.height
+            val longest = max(srcW, srcH)
+            if (longest > cappedEdge) {
+                val scale = cappedEdge.toFloat() / longest.toFloat()
+                val targetW = max(1, (srcW * scale).roundToInt())
+                val targetH = max(1, (srcH * scale).roundToInt())
+                decoder.setTargetSize(targetW, targetH)
+            }
+        }
+        val argbBitmap = if (bitmap.config != Bitmap.Config.ARGB_8888) {
+            val converted = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            releaseBitmap(bitmap)
+            converted ?: throw IOException("Konversi bitmap ke ARGB_8888 gagal.")
+        } else {
+            bitmap
+        }
+        val fitted = fitLongestEdge(argbBitmap, cappedEdge)
+        if (fitted !== argbBitmap) {
+            releaseBitmap(argbBitmap)
+        }
+        return fitted
+    }
+
+    private fun decodeFileWithBitmapFactory(
+        imageFile: File,
+        rawWidth: Int,
+        rawHeight: Int,
+        cappedEdge: Int
+    ): Bitmap {
+        val exifFlag = fetchOrientationFlagFromFile(imageFile)
         val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = computeSubsamplingFactor(dimProbe.outWidth, dimProbe.outHeight, cappedEdge)
+            inSampleSize = computeSubsamplingFactor(rawWidth, rawHeight, cappedEdge)
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inMutable = false
         }
 
-        val rawBitmap = context.contentResolver.openInputStream(sourceUri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: throw IOException("Proses decode bitmap gagal.")
+        val rawBitmap = BitmapFactory.decodeFile(imageFile.absolutePath, decodeOpts)
+            ?: throw IOException("BitmapFactory gagal mendecode ${imageFile.name}.")
+
+        val argbBitmap = if (rawBitmap.config != Bitmap.Config.ARGB_8888) {
+            val converted = rawBitmap.copy(Bitmap.Config.ARGB_8888, false)
+            releaseBitmap(rawBitmap)
+            converted ?: throw IOException("Konversi bitmap ke ARGB_8888 gagal.")
+        } else {
+            rawBitmap
+        }
 
         val rotatedBitmap = try {
-            fixRotation(rawBitmap, exifFlag)
+            fixRotation(argbBitmap, exifFlag)
         } catch (err: Throwable) {
-            releaseBitmap(rawBitmap)
+            releaseBitmap(argbBitmap)
             throw err
         }
-        if (rotatedBitmap !== rawBitmap) {
-            releaseBitmap(rawBitmap)
+        if (rotatedBitmap !== argbBitmap) {
+            releaseBitmap(argbBitmap)
         }
 
         val finalBitmap = try {
@@ -81,7 +314,7 @@ object ImagePreprocessor {
             releaseBitmap(rotatedBitmap)
         }
 
-        finalBitmap
+        return finalBitmap
     }
 
     fun sliceTextRegion(
@@ -182,7 +415,7 @@ object ImagePreprocessor {
                 ?: throw IOException("Stream tujuan galeri tidak dapat dibuka.")
             stream.use { out ->
                 pngFile.inputStream().use { input ->
-                    input.copyTo(out, bufferSize = 32 * 1024)
+                    input.copyTo(out, bufferSize = COPY_BUFFER_BYTES)
                 }
                 out.flush()
             }
@@ -206,15 +439,13 @@ object ImagePreprocessor {
         }
     }
 
-    private fun fetchOrientationFlag(context: Context, uri: Uri): Int {
+    private fun fetchOrientationFlagFromFile(file: File): Int {
         return try {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
-        } catch (_: Exception) {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (_: Throwable) {
             ExifInterface.ORIENTATION_NORMAL
         }
     }
