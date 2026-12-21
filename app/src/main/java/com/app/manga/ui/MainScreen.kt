@@ -1,5 +1,7 @@
 package com.app.manga.ui
 
+import android.graphics.BitmapFactory
+import java.io.File
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -1278,17 +1280,4 @@ private fun decodePreviewFile(file: File, maxSide: Int): Bitmap? {
         inPreferredConfig = Bitmap.Config.ARGB_8888
     }
     return BitmapFactory.decodeFile(file.absolutePath, opts)
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) return "0 B"
-    val kb = bytes / 1024.0
-    val mb = kb / 1024.0
-    val gb = mb / 1024.0
-    return when {
-        gb >= 1.0 -> String.format(Locale.US, "%.2f GB", gb)
-        mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
-        kb >= 1.0 -> String.format(Locale.US, "%.0f KB", kb)
-        else -> "$bytes B"
-    }
 }
