@@ -1,6 +1,7 @@
 package com.app.manga.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +14,7 @@ import com.app.manga.model.PipelineOutput
 import com.app.manga.model.PipelineProgress
 import com.app.manga.model.PipelineStage
 import com.app.manga.model.ReadingDirection
+import com.app.manga.model.SafetyLimits
 import com.app.manga.model.TargetLanguage
 import com.app.manga.pipeline.MangaTranslationPipeline
 import com.app.manga.storage.ModelStorageManager
@@ -33,6 +35,12 @@ data class MainUiState(
     val importingKind: ImportedModelKind? = null,
     val importProgressFraction: Float = 0f,
     val selectedImageUri: Uri? = null,
+    val activePagePath: String? = null,
+    val activePageBytes: Long = 0L,
+    val isActivePageValid: Boolean = false,
+    val isLoadingPreview: Boolean = false,
+    val previewBitmap: Bitmap? = null,
+    val previewError: String? = null,
     val ocrLanguage: OcrLanguage = OcrLanguage.JAPANESE,
     val targetLanguage: TargetLanguage = TargetLanguage.INDONESIAN,
     val readingDirection: ReadingDirection = ReadingDirection.RTL_MANGA,
@@ -57,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var activeJob: Job? = null
+    private var previewJob: Job? = null
 
     init {
         refreshModels()
@@ -102,7 +111,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         importingKind = null,
                         importProgressFraction = 0f,
-                        errorBanner = err.message ?: "Gagal mengimpor file model."
+                        errorBanner = "${err.javaClass.simpleName}: ${err.message}"
                     )
                 }
             }
@@ -124,18 +133,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Begitu Uri diterima dari picker, langsung salin ke cacheDir/active_page.img di Dispatchers.IO,
+     * lalu decode pratinjau langsung dari file lokal tersebut.
+     * Bitmap pratinjau yang masih dipakai Compose tidak pernah di-recycle secara manual.
+     */
     fun onImageSelected(uri: Uri) {
+        previewJob?.cancel()
+        activeJob?.cancel()
+
+        val targetFile = ImagePreprocessor.getActivePageFile(appContext)
+        val tempFile = ImagePreprocessor.getActivePageTempFile(appContext)
+
         _uiState.update {
             it.copy(
                 selectedImageUri = uri,
+                activePagePath = null,
+                activePageBytes = 0L,
+                isActivePageValid = false,
+                isLoadingPreview = true,
+                previewBitmap = null,
+                previewError = null,
                 output = null,
-                showOriginalPreview = false,
+                showOriginalPreview = true,
                 errorBanner = null,
+                statusNotice = null,
                 progress = PipelineProgress(
                     stage = PipelineStage.IDLE,
-                    message = "Halaman siap diterjemahkan."
+                    message = "Menyalin gambar ke penyimpanan lokal..."
                 )
             )
+        }
+
+        previewJob = viewModelScope.launch {
+            try {
+                val stagedFile = ImagePreprocessor.stageUriToActivePageFile(appContext, uri)
+                val decodedPreview = ImagePreprocessor.decodeAndConstrainFile(
+                    imageFile = stagedFile,
+                    maxEdgePx = SafetyLimits.MAX_IMAGE_SIDE_PX
+                )
+
+                _uiState.update {
+                    it.copy(
+                        activePagePath = stagedFile.absolutePath,
+                        activePageBytes = stagedFile.length(),
+                        isActivePageValid = true,
+                        isLoadingPreview = false,
+                        previewBitmap = decodedPreview,
+                        previewError = null,
+                        showOriginalPreview = true,
+                        errorBanner = null,
+                        progress = PipelineProgress(
+                            stage = PipelineStage.IDLE,
+                            message = "Halaman siap diterjemahkan (${decodedPreview.width}x${decodedPreview.height} px)."
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val inspectedFile = if (targetFile.exists()) targetFile else tempFile
+                val diag = ImagePreprocessor.formatDiagnosticError(t, uri, inspectedFile)
+                _uiState.update {
+                    it.copy(
+                        activePagePath = null,
+                        activePageBytes = if (inspectedFile.exists()) inspectedFile.length() else 0L,
+                        isActivePageValid = false,
+                        isLoadingPreview = false,
+                        previewBitmap = null,
+                        previewError = diag,
+                        errorBanner = diag,
+                        progress = PipelineProgress(
+                            stage = PipelineStage.ERROR,
+                            message = "Gagal memuat gambar dari picker."
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -152,7 +226,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun togglePreviewMode(showOriginal: Boolean) {
-        _uiState.update { it.copy(showOriginalPreview = showOriginal) }
+        val snapshot = _uiState.value
+        val activeFile = snapshot.activePagePath?.let { File(it) }
+        val translatedFile = snapshot.output?.previewFilePath?.let { File(it) }
+        val targetFile = if (showOriginal) activeFile else translatedFile
+
+        if (targetFile == null) {
+            _uiState.update {
+                it.copy(
+                    showOriginalPreview = showOriginal,
+                    previewBitmap = null,
+                    isLoadingPreview = false,
+                    previewError = "File pratinjau belum tersedia."
+                )
+            }
+            return
+        }
+
+        previewJob?.cancel()
+        _uiState.update {
+            it.copy(
+                showOriginalPreview = showOriginal,
+                isLoadingPreview = true,
+                previewError = null
+            )
+        }
+
+        previewJob = viewModelScope.launch {
+            try {
+                val bmp = ImagePreprocessor.decodeAndConstrainFile(
+                    imageFile = targetFile,
+                    maxEdgePx = SafetyLimits.MAX_IMAGE_SIDE_PX
+                )
+                _uiState.update {
+                    it.copy(
+                        isLoadingPreview = false,
+                        previewBitmap = bmp,
+                        previewError = null
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val diag = ImagePreprocessor.formatDiagnosticError(t, snapshot.selectedImageUri, targetFile)
+                _uiState.update {
+                    it.copy(
+                        isLoadingPreview = false,
+                        previewBitmap = null,
+                        previewError = diag,
+                        errorBanner = diag
+                    )
+                }
+            }
+        }
     }
 
     fun clearNotices() {
@@ -163,11 +289,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val snapshot = _uiState.value
         if (snapshot.isTranslating || snapshot.importingKind != null) return
 
-        val imageUri = snapshot.selectedImageUri
-        if (imageUri == null) {
-            _uiState.update { it.copy(errorBanner = "Pilih gambar halaman manga terlebih dahulu.") }
+        val activeFile = snapshot.activePagePath?.let { File(it) }
+            ?: ImagePreprocessor.getActivePageFile(appContext)
+
+        if (!snapshot.isActivePageValid || !activeFile.exists() || activeFile.length() <= 0L) {
+            val diag = "File gambar aktif (active_page.img) belum valid. Pilih ulang gambar terlebih dahulu."
+            _uiState.update {
+                it.copy(
+                    errorBanner = diag,
+                    previewError = it.previewError ?: diag,
+                    progress = PipelineProgress(
+                        stage = PipelineStage.ERROR,
+                        message = "Gambar belum siap diterjemahkan."
+                    )
+                )
+            }
             return
         }
+
         if (!snapshot.registry.isReadyForPipeline) {
             val missingNames = snapshot.registry.missingRequired.joinToString(", ") { it.displayName }
             _uiState.update { it.copy(errorBanner = "Model wajib belum lengkap: $missingNames") }
@@ -198,7 +337,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             try {
                 val result = pipeline.run(
-                    imageUri = imageUri,
+                    imageFile = activeFile,
                     config = config,
                     onProgress = { progress ->
                         _uiState.update { it.copy(progress = progress) }
@@ -206,15 +345,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
 
                 result.onSuccess { output ->
+                    val outputFile = File(output.previewFilePath)
+                    val renderedPreview = try {
+                        ImagePreprocessor.decodeAndConstrainFile(
+                            imageFile = outputFile,
+                            maxEdgePx = SafetyLimits.MAX_IMAGE_SIDE_PX
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+
                     _uiState.update {
                         it.copy(
                             isTranslating = false,
                             output = output,
                             showOriginalPreview = false,
+                            isLoadingPreview = false,
+                            previewBitmap = renderedPreview ?: it.previewBitmap,
+                            previewError = if (renderedPreview == null) {
+                                "Hasil selesai, tetapi gagal memuat pratinjau PNG: ${outputFile.absolutePath} | bytes=${outputFile.length()}"
+                            } else {
+                                null
+                            },
                             statusNotice = "Selesai dalam ${output.elapsedMs / 1000.0} dtk (${output.segments.size} teks)."
                         )
                     }
-                }.onFailure { err ->
+                }.onFailure { t ->
+                    val diag = ImagePreprocessor.formatDiagnosticError(t, snapshot.selectedImageUri, activeFile)
                     _uiState.update {
                         it.copy(
                             isTranslating = false,
@@ -222,7 +381,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 stage = PipelineStage.ERROR,
                                 message = "Terjemahan gagal dijalankan."
                             ),
-                            errorBanner = err.message ?: "Terjadi kesalahan pada pipeline offline."
+                            errorBanner = diag
                         )
                     }
                 }
@@ -237,6 +396,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         statusNotice = "Terjemahan dibatalkan oleh pengguna."
                     )
                 }
+            } catch (t: Throwable) {
+                val diag = ImagePreprocessor.formatDiagnosticError(t, snapshot.selectedImageUri, activeFile)
+                _uiState.update {
+                    it.copy(
+                        isTranslating = false,
+                        progress = PipelineProgress(
+                            stage = PipelineStage.ERROR,
+                            message = "Terjemahan gagal dijalankan."
+                        ),
+                        errorBanner = diag
+                    )
+                }
             } finally {
                 activeJob = null
             }
@@ -249,28 +420,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveResultToGallery() {
         val previewPath = _uiState.value.output?.previewFilePath ?: return
+        val sourceFile = File(previewPath)
         viewModelScope.launch {
-            runCatching {
+            try {
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 val fileName = "manga_offline_$timestamp.png"
                 ImagePreprocessor.exportPngToGallery(
                     context = appContext,
-                    pngFile = File(previewPath),
+                    pngFile = sourceFile,
                     fileName = fileName
                 )
-            }.onSuccess {
                 _uiState.update {
                     it.copy(statusNotice = "Gambar disimpan ke Galeri (Pictures/MangaOffline).")
                 }
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val diag = ImagePreprocessor.formatDiagnosticError(t, null, sourceFile)
                 _uiState.update {
-                    it.copy(errorBanner = err.message ?: "Gagal menyimpan gambar ke Galeri.")
+                    it.copy(errorBanner = diag)
                 }
             }
         }
     }
 
     override fun onCleared() {
+        previewJob?.cancel()
         activeJob?.cancel()
         super.onCleared()
     }
