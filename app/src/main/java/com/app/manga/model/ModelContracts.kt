@@ -15,14 +15,14 @@ object SafetyLimits {
     const val LLM_MAX_NEW_TOKENS: Int = 512
 
     const val DETECTOR_INPUT_SIZE: Int = 640
-    const val DETECTOR_CONF_THRESHOLD: Float = 0.25f
+    const val DETECTOR_CONF_THRESHOLD: Float = 0.15f
     const val DETECTOR_IOU_THRESHOLD: Float = 0.45f
     const val MAX_DETECTED_BOXES: Int = 40
 
     const val OCR_TARGET_HEIGHT_PX: Int = 48
     const val OCR_MAX_WIDTH_PX: Int = 960
     const val MIN_BOX_SIDE_PX: Int = 8
-    const val CROP_PADDING_PX: Int = 4
+    const val CROP_PADDING_PX: Int = 8
 
     const val CLEAN_MASK_DILATION_PX: Int = 3
     const val CLEAN_BORDER_SAMPLE_PX: Int = 6
