@@ -217,8 +217,9 @@ Java_com_app_manga_llm_LlamaNativeBridge_nativeLoadModel(
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;
     // mmap aktif + mlock mati agar kernel Linux bisa melepas halaman model di HP RAM 4 GB
-    model_params.use_mmap = true;
-    model_params.use_mlock = false;
+    // model_params.use_mmap = true;
+    // model_params.use_mlock = false;
+
 
     session->model = llama_model_load_from_file(model_path.c_str(), model_params);
     if (session->model == nullptr) {
