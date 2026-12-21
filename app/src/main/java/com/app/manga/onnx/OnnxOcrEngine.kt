@@ -177,10 +177,10 @@ class OnnxOcrEngine(
     private fun resizeForRecognizer(crop: Bitmap): Bitmap {
         val canvasBitmap = Bitmap.createBitmap(maxTargetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(canvasBitmap)
-        canvas.drawColor(Color.WHITE)
+        canvas.drawColor(Color.rgb(128, 128, 128))
 
         val aspect = crop.width.toFloat() / max(1, crop.height).toFloat()
-        val desiredW = (targetHeight * aspect).roundToInt().coerceIn(8, maxTargetWidth)
+        val desiredW = (targetHeight * aspect).roundToInt().coerceIn(32, maxTargetWidth)
 
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         val srcRect = Rect(0, 0, crop.width, crop.height)
@@ -367,8 +367,8 @@ class OnnxOcrEngine(
 
         return content.lineSequence()
             .map { it.trimEnd('\r') }
-            .filter { it.isNotEmpty() }
             .toList()
+            .dropLastWhile { it.isEmpty() }
     }
 
     private data class DecodedLine(
