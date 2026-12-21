@@ -32,33 +32,88 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK, NDK 27, dan CMake 3.22.1
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android Build Tools, NDK, dan CMake
+      - name: Setup Android SDK, NDK 27.2.12479018, dan CMake 3.22.1
+        shell: bash
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager \
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "ERROR: Direktori Android SDK tidak ditemukan di $SDK_ROOT"
+            exit 1
+          fi
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          elif [ -d "$SDK_ROOT/cmdline-tools" ]; then
+            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -maxdepth 2 -type f -name "sdkmanager" | sort -V | tail -n 1)
+          fi
+
+          if [ -z "$SDKMANAGER" ] && command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER=$(command -v sdkmanager)
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager tidak ditemukan di runner."
+            exit 1
+          fi
+
+          echo "Menggunakan SDK_ROOT=$SDK_ROOT"
+          echo "Menggunakan SDKMANAGER=$SDKMANAGER"
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          set -o pipefail
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
 
-      - name: Cache sumber llama.cpp v1.0.0
+          ls -la "$SDK_ROOT/ndk/27.2.12479018"
+          ls -la "$SDK_ROOT/cmake/3.22.1"
+
+      - name: Verifikasi tag llama.cpp yang tersedia
+        id: llama-ref
+        shell: bash
+        run: |
+          TARGET_REPO="https://github.com/ggml-org/llama.cpp.git"
+          PREFERRED_TAG="v1.0.0"
+          if git ls-remote --exit-code --tags "$TARGET_REPO" "refs/tags/${PREFERRED_TAG}" >/dev/null 2>&1; then
+            echo "Tag resmi ${PREFERRED_TAG} ditemukan."
+            echo "ref=${PREFERRED_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            DEFAULT_BRANCH=$(git ls-remote --symref "$TARGET_REPO" HEAD | awk '/^ref:/ { sub("refs/heads/", "", $2); print $2; exit }')
+            if [ -z "$DEFAULT_BRANCH" ]; then
+              DEFAULT_BRANCH="master"
+            fi
+            echo "Tag ${PREFERRED_TAG} tidak ditemukan; menggunakan branch default: ${DEFAULT_BRANCH}"
+            echo "ref=${DEFAULT_BRANCH}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache sumber llama.cpp
         id: cache-llama
         uses: actions/cache@v4
         with:
           path: app/src/main/cpp/third_party/llama.cpp
-          key: llama-cpp-v1.0.0
+          key: llama-cpp-${{ steps.llama-ref.outputs.ref }}
 
-      - name: Clone llama.cpp v1.0.0
+      - name: Clone sumber llama.cpp
         if: steps.cache-llama.outputs.cache-hit != 'true'
+        shell: bash
         run: |
+          rm -rf app/src/main/cpp/third_party/llama.cpp
           mkdir -p app/src/main/cpp/third_party
-          git clone --depth 1 --branch v1.0.0 \
+          git clone --depth 1 --branch "${{ steps.llama-ref.outputs.ref }}" \
             https://github.com/ggml-org/llama.cpp.git \
             app/src/main/cpp/third_party/llama.cpp
+          test -f app/src/main/cpp/third_party/llama.cpp/CMakeLists.txt
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
