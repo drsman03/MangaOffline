@@ -1,0 +1,19 @@
+# Build outputs
+.gradle/
+build/
+app/build/
+app/.cxx/
+*.apk
+*.aab
+
+# Local IDE / SDK
+local.properties
+.idea/
+*.iml
+
+# Vendored native source (di-clone otomatis oleh GitHub Actions)
+app/src/main/cpp/third_party/
+
+# Cegah file model AI ikut ter-commit ke repository
+*.onnx
+*.gguf
