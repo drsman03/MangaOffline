@@ -110,7 +110,31 @@ class OnnxOcrEngine(
                 padPx = SafetyLimits.CROP_PADDING_PX
             )
             val result = try {
-                recognizeSingleCrop(activeSession, crop)
+                val lineBitmaps = splitIntoHorizontalLines(crop)
+                if (lineBitmaps.size <= 1) {
+                    recognizeSingleCrop(activeSession, crop)
+                } else {
+                    val lineTexts = ArrayList<String>(lineBitmaps.size)
+                    var confSum = 0f
+                    var validCount = 0
+                    for (lineBmp in lineBitmaps) {
+                        try {
+                            val lineRes = recognizeSingleCrop(activeSession, lineBmp)
+                            val t = normalizeOcrText(lineRes.text)
+                            if (t.isNotEmpty()) {
+                                lineTexts.add(t)
+                                confSum += lineRes.confidence
+                                validCount++
+                            }
+                        } finally {
+                            if (lineBmp !== crop) {
+                                ImagePreprocessor.releaseBitmap(lineBmp)
+                            }
+                        }
+                    }
+                    val avgConf = if (validCount > 0) confSum / validCount else 0f
+                    DecodedLine(lineTexts.joinToString(" "), avgConf)
+                }
             } finally {
                 ImagePreprocessor.releaseBitmap(crop)
             }
@@ -131,7 +155,63 @@ class OnnxOcrEngine(
 
         return segments
     }
+   private fun splitIntoHorizontalLines(crop: Bitmap): List<Bitmap> {
+        val w = crop.width
+        val h = crop.height
+        // Kalau gambar sudah pendek (1 baris), langsung kembalikan utuh
+        if (h < 48 || w < 24) return listOf(crop)
 
+        val pixels = IntArray(w * h)
+        crop.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // Hitung berapa banyak piksel gelap (tinta huruf) di setiap baris horizontal
+        val darkCounts = IntArray(h)
+        var maxDark = 0
+        for (y in 0 until h) {
+            var count = 0
+            val rowOffset = y * w
+            for (x in 0 until w) {
+                val p = pixels[rowOffset + x]
+                val lum = (0.299f * ((p shr 16) and 0xFF) +
+                    0.587f * ((p shr 8) and 0xFF) +
+                    0.114f * (p and 0xFF))
+                if (lum < 150f) count++
+            }
+            darkCounts[y] = count
+            if (count > maxDark) maxDark = count
+        }
+
+        if (maxDark < 3) return listOf(crop)
+
+        val threshold = max(2, (maxDark * 0.08f).roundToInt())
+        val bands = ArrayList<IntRange>()
+        var inBand = false
+        var startY = 0
+        for (y in 0 until h) {
+            val isTextRow = darkCounts[y] >= threshold
+            if (isTextRow && !inBand) {
+                inBand = true
+                startY = y
+            } else if (!isTextRow && inBand) {
+                inBand = false
+                if (y - startY >= 8) {
+                    bands.add(startY until y)
+                }
+            }
+        }
+        if (inBand && h - startY >= 8) {
+            bands.add(startY until h)
+        }
+
+        if (bands.size <= 1) return listOf(crop)
+
+        val padY = 4
+        return bands.map { range ->
+            val top = (range.first - padY).coerceAtLeast(0)
+            val bottom = (range.last + 1 + padY).coerceAtMost(h)
+            Bitmap.createBitmap(crop, 0, top, w, (bottom - top).coerceAtLeast(1))
+        }
+    }
     override fun close() {
         val currentSession = session
         session = null
@@ -177,7 +257,7 @@ class OnnxOcrEngine(
     private fun resizeForRecognizer(crop: Bitmap): Bitmap {
         val canvasBitmap = Bitmap.createBitmap(maxTargetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(canvasBitmap)
-        canvas.drawColor(Color.rgb(128, 128, 128))
+        canvas.drawColor(Color.WHITE)
 
         val aspect = crop.width.toFloat() / max(1, crop.height).toFloat()
         val desiredW = (targetHeight * aspect).roundToInt().coerceIn(32, maxTargetWidth)
