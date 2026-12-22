@@ -340,6 +340,8 @@ object ImagePreprocessor {
         )
         val drawnW = max(1, (page.width * ratio).roundToInt())
         val drawnH = max(1, (page.height * ratio).roundToInt())
+        val scaleX = drawnW.toFloat() / page.width.toFloat()
+        val scaleY = drawnH.toFloat() / page.height.toFloat()
         val offsetX = (targetW - drawnW) / 2
         val offsetY = (targetH - drawnH) / 2
 
@@ -355,6 +357,8 @@ object ImagePreprocessor {
         return LetterboxFrame(
             bitmap = canvasBitmap,
             scaleFactor = ratio,
+            scaleX = scaleX,
+            scaleY = scaleY,
             padLeftPx = offsetX.toFloat(),
             padTopPx = offsetY.toFloat(),
             sourceWidth = page.width,
@@ -515,13 +519,21 @@ data class LetterboxFrame(
     val padLeftPx: Float,
     val padTopPx: Float,
     val sourceWidth: Int,
-    val sourceHeight: Int
+    val sourceHeight: Int,
+    val scaleX: Float = scaleFactor,
+    val scaleY: Float = scaleFactor
 ) {
     fun mapBoxToOriginal(left: Float, top: Float, right: Float, bottom: Float): BoxRect {
-        val origL = ((left - padLeftPx) / scaleFactor).roundToInt()
-        val origT = ((top - padTopPx) / scaleFactor).roundToInt()
-        val origR = ((right - padLeftPx) / scaleFactor).roundToInt()
-        val origB = ((bottom - padTopPx) / scaleFactor).roundToInt()
+        val safeScaleX = if (scaleX > 0f) scaleX else 1f
+        val safeScaleY = if (scaleY > 0f) scaleY else 1f
+        val x1 = min(left, right)
+        val x2 = max(left, right)
+        val y1 = min(top, bottom)
+        val y2 = max(top, bottom)
+        val origL = ((x1 - padLeftPx) / safeScaleX).roundToInt()
+        val origT = ((y1 - padTopPx) / safeScaleY).roundToInt()
+        val origR = ((x2 - padLeftPx) / safeScaleX).roundToInt()
+        val origB = ((y2 - padTopPx) / safeScaleY).roundToInt()
         return BoxRect(origL, origT, origR, origB).clamp(sourceWidth, sourceHeight)
     }
 }

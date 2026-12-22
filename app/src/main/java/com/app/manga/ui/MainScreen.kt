@@ -1,6 +1,10 @@
 package com.app.manga.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.widget.Toast
 import java.io.File
 import android.graphics.Bitmap
 import android.net.Uri
@@ -9,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,10 +23,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -56,6 +63,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -334,7 +343,7 @@ private fun TranslateTabContent(
                 }
 
                 Text(
-                    text = "Batas Aman Terkunci: Maks ${SafetyLimits.MAX_IMAGE_SIDE_PX}px • n_ctx=${SafetyLimits.LLM_CONTEXT_SIZE} • threads=${SafetyLimits.LLM_THREADS} • temp=${SafetyLimits.LLM_TEMPERATURE}",
+                    text = "Batas Aman Terkunci: Maks ${SafetyLimits.MAX_IMAGE_SIDE_PX}px • n_ctx=${SafetyLimits.LLM_CONTEXT_SIZE} • threads=${SafetyLimits.LLM_THREADS} • temp=${SafetyLimits.LLM_TEMPERATURE} • rep=${SafetyLimits.LLM_REPEAT_PENALTY}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -417,6 +426,15 @@ private fun TranslateTabContent(
                 canToggle = state.output != null && state.isActivePageValid,
                 onToggle = onTogglePreview,
                 onSaveToGallery = onSaveToGallery
+            )
+        }
+
+        val currentOutput = state.output
+        if (currentOutput != null) {
+            DiagnosticLogCard(
+                logText = currentOutput.diagnosticLog.ifBlank {
+                    formatFallbackDiagnosticLog(currentOutput.segments)
+                }
             )
         }
 
@@ -609,6 +627,79 @@ private fun PreviewCard(
             }
         }
     }
+}
+
+@Composable
+private fun DiagnosticLogCard(logText: String) {
+    val context = LocalContext.current
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Log Diagnosa (BOX • OCR • LLM)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("MangaOffline Log", logText))
+                        Toast.makeText(context, "Log diagnosa disalin", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("Salin Log")
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 64.dp, max = 220.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                    .verticalScroll(rememberScrollState())
+                    .horizontalScroll(rememberScrollState())
+                    .padding(10.dp)
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = logText.ifBlank { "(Belum ada log)" },
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatFallbackDiagnosticLog(segments: List<TranslatedSegment>): String {
+    if (segments.isEmpty()) return "Tidak ada balon teks."
+    return buildString {
+        segments.forEachIndexed { index, seg ->
+            if (index > 0) appendLine("---")
+            val r = seg.rect
+            appendLine("#${seg.id} BOX=(${r.left},${r.top},${r.right},${r.bottom}) [${r.width}x${r.height}]")
+            appendLine("OCR mentah: ${seg.rawOcrText.ifEmpty { "<kosong>" }}")
+            appendLine("LLM mentah: ${seg.rawLlmOutput.ifEmpty { "<kosong>" }}")
+        }
+    }.trimEnd()
 }
 
 @Composable

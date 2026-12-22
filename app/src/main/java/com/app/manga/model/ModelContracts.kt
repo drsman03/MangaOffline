@@ -11,7 +11,9 @@ object SafetyLimits {
     const val MAX_IMAGE_SIDE_PX: Int = 1280
     const val LLM_CONTEXT_SIZE: Int = 1024
     const val LLM_THREADS: Int = 4
-    const val LLM_TEMPERATURE: Float = 0.2f
+    const val LLM_TEMPERATURE: Float = 0.15f
+    const val LLM_MAX_TEMPERATURE: Float = 0.2f
+    const val LLM_REPEAT_PENALTY: Float = 1.1f
     const val LLM_MAX_NEW_TOKENS: Int = 512
 
     const val DETECTOR_INPUT_SIZE: Int = 640
@@ -185,14 +187,17 @@ data class OcrSegment(
     val id: Int,
     val rect: BoxRect,
     val confidence: Float,
-    val sourceText: String
+    val sourceText: String,
+    val rawText: String = sourceText
 )
 
 data class TranslatedSegment(
     val id: Int,
     val rect: BoxRect,
     val sourceText: String,
-    val translatedText: String
+    val translatedText: String,
+    val rawOcrText: String = sourceText,
+    val rawLlmOutput: String = translatedText
 )
 
 data class PipelineConfig(
@@ -203,6 +208,7 @@ data class PipelineConfig(
     val llmContextSize: Int = SafetyLimits.LLM_CONTEXT_SIZE,
     val llmThreads: Int = SafetyLimits.LLM_THREADS,
     val llmTemperature: Float = SafetyLimits.LLM_TEMPERATURE,
+    val llmRepeatPenalty: Float = SafetyLimits.LLM_REPEAT_PENALTY,
     val llmMaxNewTokens: Int = SafetyLimits.LLM_MAX_NEW_TOKENS,
     val detectorConfThreshold: Float = SafetyLimits.DETECTOR_CONF_THRESHOLD,
     val detectorIouThreshold: Float = SafetyLimits.DETECTOR_IOU_THRESHOLD,
@@ -219,8 +225,11 @@ data class PipelineConfig(
         require(llmThreads in 1..SafetyLimits.LLM_THREADS) {
             "llmThreads harus di antara 1 dan ${SafetyLimits.LLM_THREADS}"
         }
-        require(llmTemperature in 0.0f..SafetyLimits.LLM_TEMPERATURE) {
-            "llmTemperature dikunci maksimal ${SafetyLimits.LLM_TEMPERATURE}"
+        require(llmTemperature in 0.0f..SafetyLimits.LLM_MAX_TEMPERATURE) {
+            "llmTemperature dikunci maksimal ${SafetyLimits.LLM_MAX_TEMPERATURE}"
+        }
+        require(llmRepeatPenalty in 1.0f..1.5f) {
+            "llmRepeatPenalty harus di antara 1.0 dan 1.5"
         }
         require(maskDilationPx in 0..10) {
             "maskDilationPx harus di antara 0 dan 10"
@@ -236,7 +245,7 @@ enum class PipelineStage(val stepIndex: Int, val label: String) {
     LOADING_IMAGE(1, "Memuat & memperkecil gambar"),
     DETECTING(2, "Mendeteksi balon teks (ONNX)"),
     OCR_READING(3, "Membaca teks asli (OCR ONNX)"),
-    TRANSLATING(4, "Menerjemahkan batch (LLM lokal)"),
+    TRANSLATING(4, "Menerjemahkan dialog (LLM lokal)"),
     CLEANING_AND_RENDERING(5, "Menghapus teks & merender ulang"),
     COMPLETED(6, "Selesai"),
     ERROR(0, "Gagal")
@@ -259,5 +268,6 @@ data class PipelineOutput(
     val imageHeight: Int,
     val segments: List<TranslatedSegment>,
     val elapsedMs: Long,
-    val usedCustomFont: Boolean
+    val usedCustomFont: Boolean,
+    val diagnosticLog: String = ""
 )

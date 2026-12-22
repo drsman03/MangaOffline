@@ -21,13 +21,15 @@ class LocalLlmEngine(
     contextSize: Int = SafetyLimits.LLM_CONTEXT_SIZE,
     threadCount: Int = SafetyLimits.LLM_THREADS,
     private val temperature: Float = SafetyLimits.LLM_TEMPERATURE,
+    private val repeatPenalty: Float = SafetyLimits.LLM_REPEAT_PENALTY,
     private val maxNewTokens: Int = SafetyLimits.LLM_MAX_NEW_TOKENS
 ) : Closeable {
 
     private val lock = Any()
     private val lockedCtx: Int = contextSize.coerceIn(256, SafetyLimits.LLM_CONTEXT_SIZE)
     private val lockedThreads: Int = threadCount.coerceIn(1, SafetyLimits.LLM_THREADS)
-    private val lockedTemp: Float = temperature.coerceIn(0.0f, SafetyLimits.LLM_TEMPERATURE)
+    private val lockedTemp: Float = temperature.coerceIn(0.0f, SafetyLimits.LLM_MAX_TEMPERATURE)
+    private val lockedRepeatPenalty: Float = repeatPenalty.coerceIn(1.0f, 1.5f)
     private val lockedMaxTokens: Int = maxNewTokens.coerceIn(64, SafetyLimits.LLM_MAX_NEW_TOKENS)
 
     @Volatile
@@ -58,33 +60,31 @@ class LocalLlmEngine(
     ): List<TranslatedSegment> {
         if (segments.isEmpty()) return emptyList()
 
-        val batches = partitionIntoSafeBatches(segments)
         val output = ArrayList<TranslatedSegment>(segments.size)
         var completed = 0
 
-        for (batch in batches) {
-            val translatedMap = translateSingleBatch(
-                batch = batch,
+        // Terjemahkan per balon dengan prompt ChatML Qwen2.5 agar tidak tertukar/halusinasi [ID]
+        for (seg in segments) {
+            val rawResponse = translateSingleSegment(
+                ocrText = seg.sourceText,
                 sourceLanguage = sourceLanguage,
                 targetLanguage = targetLanguage
             )
+            val cleaned = cleanTranslationOutput(rawResponse)
+            val finalTranslated = cleaned.ifEmpty { seg.sourceText }
 
-            for (seg in batch) {
-                val translated = translatedMap[seg.id]
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() }
-                    ?: seg.sourceText
-                output.add(
-                    TranslatedSegment(
-                        id = seg.id,
-                        rect = seg.rect,
-                        sourceText = seg.sourceText,
-                        translatedText = translated
-                    )
+            output.add(
+                TranslatedSegment(
+                    id = seg.id,
+                    rect = seg.rect,
+                    sourceText = seg.sourceText,
+                    translatedText = finalTranslated,
+                    rawOcrText = seg.rawText,
+                    rawLlmOutput = rawResponse
                 )
-            }
+            )
 
-            completed += batch.size
+            completed++
             onBatchDone(completed, segments.size)
         }
 
@@ -101,11 +101,11 @@ class LocalLlmEngine(
         }
     }
 
-    private fun translateSingleBatch(
-        batch: List<OcrSegment>,
+    private fun translateSingleSegment(
+        ocrText: String,
         sourceLanguage: OcrLanguage,
         targetLanguage: TargetLanguage
-    ): Map<Int, String> {
+    ): String {
         val handle = synchronized(lock) {
             if (nativeHandle == 0L) {
                 throw IllegalStateException("LocalLlmEngine sudah di-unload dari memori.")
@@ -113,11 +113,11 @@ class LocalLlmEngine(
             nativeHandle
         }
 
-        val prompt = buildBatchPrompt(batch, sourceLanguage, targetLanguage)
+        val prompt = buildChatMlPrompt(ocrText, sourceLanguage, targetLanguage)
         val estimatedInputTokens = estimateTokenCount(prompt)
-        val budgetForOutput = (lockedCtx - estimatedInputTokens - 24).coerceIn(64, lockedMaxTokens)
+        val budgetForOutput = (lockedCtx - estimatedInputTokens - 24).coerceIn(32, lockedMaxTokens)
 
-        val rawResponse = synchronized(lock) {
+        return synchronized(lock) {
             if (nativeHandle == 0L) {
                 throw IllegalStateException("LocalLlmEngine sudah di-unload dari memori.")
             }
@@ -125,102 +125,49 @@ class LocalLlmEngine(
                 sessionHandle = handle,
                 prompt = prompt,
                 maxNewTokens = budgetForOutput,
-                temperature = lockedTemp
+                temperature = lockedTemp,
+                repeatPenalty = lockedRepeatPenalty
             )
         }
-
-        return parseNumberedTranslations(rawResponse, batch)
     }
 
-    private fun partitionIntoSafeBatches(segments: List<OcrSegment>): List<List<OcrSegment>> {
-        // Sisakan ruang nyaman untuk system prompt + instruksi + keluaran terjemahan di dalam n_ctx = 1024
-        val maxInputTokensPerBatch = (lockedCtx / 3).coerceIn(120, 320)
-        val maxItemsPerBatch = 6
-
-        val batches = ArrayList<List<OcrSegment>>()
-        var current = ArrayList<OcrSegment>()
-        var currentEstimate = 0
-
-        for (seg in segments) {
-            val segCost = estimateTokenCount("[${seg.id}] ${seg.sourceText}\n") + 6
-            val wouldOverflow = current.isNotEmpty() &&
-                (currentEstimate + segCost > maxInputTokensPerBatch || current.size >= maxItemsPerBatch)
-            if (wouldOverflow) {
-                batches.add(current)
-                current = ArrayList()
-                currentEstimate = 0
-            }
-            current.add(seg)
-            currentEstimate += segCost
-        }
-
-        if (current.isNotEmpty()) {
-            batches.add(current)
-        }
-        return batches
-    }
-
-    private fun buildBatchPrompt(
-        batch: List<OcrSegment>,
+    private fun buildChatMlPrompt(
+        ocrText: String,
         sourceLanguage: OcrLanguage,
         targetLanguage: TargetLanguage
     ): String {
-        val sb = StringBuilder(512)
-        sb.append("<|im_start|>system\n")
-        sb.append("You are a concise comic translator. ")
-        sb.append("Translate each numbered line from ${sourceLanguage.displayName} into natural ${targetLanguage.promptName}. ")
-        sb.append("Keep the exact [ID] prefix on every line. Output only the translated lines with no notes.<|im_end|>\n")
-        sb.append("<|im_start|>user\n")
-        for (seg in batch) {
-            val sanitized = seg.sourceText.replace('\n', ' ').trim()
-            sb.append("[${seg.id}] ").append(sanitized).append('\n')
+        val systemInstruction = if (targetLanguage == TargetLanguage.INDONESIAN) {
+            "Terjemahkan dialog manga berikut ke bahasa Indonesia yang natural dan singkat. Keluarkan hanya hasil terjemahan."
+        } else {
+            "Translate the following ${sourceLanguage.displayName} manga dialogue into natural, concise ${targetLanguage.promptName}. Output only the translation."
         }
-        sb.append("<|im_end|>\n")
-        sb.append("<|im_start|>assistant\n")
-        return sb.toString()
+        val cleanInput = ocrText.replace('\r', ' ').replace('\n', ' ').trim()
+        return buildString(256) {
+            append("<|im_start|>system\n")
+            append(systemInstruction)
+            append("<|im_end|>\n")
+            append("<|im_start|>user\n")
+            append(cleanInput)
+            append("<|im_end|>\n")
+            append("<|im_start|>assistant\n")
+        }
     }
 
-    private fun parseNumberedTranslations(
-        rawOutput: String,
-        expectedBatch: List<OcrSegment>
-    ): Map<Int, String> {
-        val cleaned = rawOutput
-            .replace("<|im_end|>", "")
-            .replace("<|endoftext|>", "")
+    private fun cleanTranslationOutput(rawOutput: String): String {
+        val stopMarkers = listOf("<|im_end|>", "<|endoftext|>", "<|im_start|>")
+        var cut = rawOutput
+        for (marker in stopMarkers) {
+            val idx = cut.indexOf(marker)
+            if (idx >= 0) {
+                cut = cut.substring(0, idx)
+            }
+        }
+        return cut
+            .replace("\r", " ")
+            .replace(Regex("[ \\t]+"), " ")
             .trim()
-        if (cleaned.isEmpty()) return emptyMap()
-
-        val validIds = expectedBatch.map { it.id }.toSet()
-        val parsed = LinkedHashMap<Int, String>(expectedBatch.size)
-        val linePattern = Regex("^\\s*(?:\\[(\\d+)]|(\\d+)[.):])\\s*(.+?)\\s*$")
-
-        val nonEmptyLines = cleaned.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-
-        for (line in nonEmptyLines) {
-            val match = linePattern.matchEntire(line) ?: continue
-            val idStr = match.groupValues[1].ifEmpty { match.groupValues[2] }
-            val id = idStr.toIntOrNull() ?: continue
-            if (id in validIds) {
-                val text = match.groupValues[3].trim()
-                if (text.isNotEmpty()) {
-                    parsed[id] = text
-                }
-            }
-        }
-
-        // Fallback jika model kecil mengembalikan baris polos berurutan tanpa prefix [ID]
-        if (parsed.isEmpty() && nonEmptyLines.size == expectedBatch.size) {
-            expectedBatch.forEachIndexed { index, seg ->
-                parsed[seg.id] = nonEmptyLines[index]
-            }
-        } else if (parsed.isEmpty() && expectedBatch.size == 1) {
-            parsed[expectedBatch.first().id] = nonEmptyLines.joinToString(" ").trim()
-        }
-
-        return parsed
+            .trim('"', '“', '”')
+            .trim()
     }
 
     private fun estimateTokenCount(text: String): Int {

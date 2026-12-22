@@ -105,8 +105,9 @@ class OnnxDetectorEngine(
             var sizeTensor: OnnxTensor? = null
             try {
                 if (origTargetSizesInputName != null) {
+                    // detector-v4-s_int8.onnx (RT-DETR-v2) mengharapkan orig_target_sizes = [width, height]
                     val sizeBuffer = java.nio.LongBuffer.wrap(
-                        longArrayOf(inputHeight.toLong(), inputWidth.toLong())
+                        longArrayOf(inputWidth.toLong(), inputHeight.toLong())
                     )
                     sizeTensor = OnnxTensor.createTensor(ortEnv, sizeBuffer, longArrayOf(1L, 2L))
                     inputs[origTargetSizesInputName] = sizeTensor
@@ -127,7 +128,7 @@ class OnnxDetectorEngine(
 
         val suppressed = applyClassAgnosticNms(
             candidates = rawCandidates,
-            iouLimit = 0.30f,
+            iouLimit = iouThreshold.coerceIn(0.15f, 0.30f),
             maxKeep = SafetyLimits.MAX_DETECTED_BOXES
         )
 
@@ -411,26 +412,50 @@ class OnnxDetectorEngine(
         val avgHeight = boxes.map { it.rect.height }.average().toFloat().coerceAtLeast(24f)
         val bandTolerance = avgHeight * 0.65f
 
-        val topSorted = boxes.sortedBy { it.rect.centerY }
+        val topSorted = boxes.sortedWith(
+            compareBy<RawCandidate> { it.rect.centerY }.thenBy { it.rect.top }
+        )
         val rows = ArrayList<MutableList<RawCandidate>>()
 
         for (box in topSorted) {
-            val matchingRow = rows.firstOrNull { row ->
-                abs(row.first().rect.centerY - box.rect.centerY) <= bandTolerance
+            var bestRow: MutableList<RawCandidate>? = null
+            var bestDist = Float.MAX_VALUE
+            for (row in rows) {
+                val rowCenterY = row.map { it.rect.centerY }.average().toFloat()
+                val dist = abs(rowCenterY - box.rect.centerY)
+                val minBoxH = row.minOf { it.rect.height }.coerceAtMost(box.rect.height).coerceAtLeast(1)
+                val rowTop = row.minOf { it.rect.top }
+                val rowBottom = row.maxOf { it.rect.bottom }
+                val overlapY = (minOf(rowBottom, box.rect.bottom) - maxOf(rowTop, box.rect.top)).coerceAtLeast(0)
+                val samePanelRow = dist <= bandTolerance || overlapY >= minBoxH * 0.45f
+                if (samePanelRow && dist < bestDist) {
+                    bestDist = dist
+                    bestRow = row
+                }
             }
-            if (matchingRow != null) {
-                matchingRow.add(box)
+            if (bestRow != null) {
+                bestRow.add(box)
             } else {
                 rows.add(mutableListOf(box))
             }
         }
 
+        // Pastikan baris diurutkan dari atas ke bawah berdasarkan rata-rata centerY baris
+        val orderedRows = rows.sortedWith(
+            compareBy<MutableList<RawCandidate>> { row -> row.map { it.rect.centerY }.average() }
+                .thenBy { row -> row.minOf { it.rect.top } }
+        )
+
         val ordered = ArrayList<DetectedBox>(boxes.size)
         var nextId = 1
-        for (row in rows) {
+        for (row in orderedRows) {
             val sortedRow = when (direction) {
-                ReadingDirection.RTL_MANGA -> row.sortedByDescending { it.rect.centerX }
-                ReadingDirection.LTR_COMIC -> row.sortedBy { it.rect.centerX }
+                ReadingDirection.RTL_MANGA -> row.sortedWith(
+                    compareByDescending<RawCandidate> { it.rect.centerX }.thenBy { it.rect.top }
+                )
+                ReadingDirection.LTR_COMIC -> row.sortedWith(
+                    compareBy<RawCandidate> { it.rect.centerX }.thenBy { it.rect.top }
+                )
             }
             for (item in sortedRow) {
                 ordered.add(
@@ -445,39 +470,72 @@ class OnnxDetectorEngine(
         }
         return ordered
     }
-     private fun parseRtDetrOutputs(
+
+    private fun parseRtDetrOutputs(
         results: OrtSession.Result,
         letterbox: LetterboxFrame,
         confThreshold: Float
     ): List<RawCandidate> {
-        val labelsTensor = results.get(0) as? OnnxTensor ?: return emptyList()
-        val boxesTensor = results.get(1) as? OnnxTensor ?: return emptyList()
-        val scoresTensor = results.get(2) as? OnnxTensor ?: return emptyList()
+        var labelsTensor: OnnxTensor? = null
+        var boxesTensor: OnnxTensor? = null
+        var scoresTensor: OnnxTensor? = null
 
-        val labelsBuffer = labelsTensor.longBuffer
+        for (entry in results) {
+            val tensor = entry.value as? OnnxTensor ?: continue
+            val name = entry.key.lowercase()
+            when {
+                name.contains("label") -> labelsTensor = tensor
+                name.contains("box") -> boxesTensor = tensor
+                name.contains("score") -> scoresTensor = tensor
+            }
+        }
+
+        if (labelsTensor == null) labelsTensor = results.get(0) as? OnnxTensor
+        if (boxesTensor == null) boxesTensor = results.get(1) as? OnnxTensor
+        if (scoresTensor == null) scoresTensor = results.get(2) as? OnnxTensor
+        if (labelsTensor == null || boxesTensor == null || scoresTensor == null) return emptyList()
+
+        val labelsLongBuffer = labelsTensor.longBuffer
+        val labelsIntBuffer = if (labelsLongBuffer == null) labelsTensor.intBuffer else null
         val scoresData = extractFloatData(scoresTensor)
         val boxesData = extractFloatData(boxesTensor)
 
         val count = minOf(scoresData.size, boxesData.size / 4)
+        var peakCoord = 0f
+        for (i in 0 until minOf(count * 4, boxesData.size)) {
+            peakCoord = max(peakCoord, boxesData[i])
+        }
+        val normalizedCoords = peakCoord in 0.001f..1.5f
+
         val out = ArrayList<RawCandidate>()
         val minScore = max(confThreshold, 0.45f)
         for (i in 0 until count) {
             val score = scoresData[i]
             if (score < minScore) continue
-            val base = i * 4
-            val rect = letterbox.mapBoxToOriginal(
-                left = boxesData[base],
-                top = boxesData[base + 1],
-                right = boxesData[base + 2],
-                bottom = boxesData[base + 3]
-            )
-            val classId = if (labelsBuffer != null && i < labelsBuffer.remaining()) {
-                labelsBuffer.get(labelsBuffer.position() + i).toInt()
-            } else {
-                0
+            val classId = when {
+                labelsLongBuffer != null && i < labelsLongBuffer.remaining() ->
+                    labelsLongBuffer.get(labelsLongBuffer.position() + i).toInt()
+                labelsIntBuffer != null && i < labelsIntBuffer.remaining() ->
+                    labelsIntBuffer.get(labelsIntBuffer.position() + i)
+                else -> -1
             }
+            // Pada detector-v4-s_int8.onnx: 0 = bubble (outline balon kosong), 1 = text_bubble, 2 = text_free
+            if (classId == 0) continue
+
+            val base = i * 4
+            val x1 = boxesData[base] * (if (normalizedCoords) inputWidth else 1)
+            val y1 = boxesData[base + 1] * (if (normalizedCoords) inputHeight else 1)
+            val x2 = boxesData[base + 2] * (if (normalizedCoords) inputWidth else 1)
+            val y2 = boxesData[base + 3] * (if (normalizedCoords) inputHeight else 1)
+
+            val rect = letterbox.mapBoxToOriginal(
+                left = x1,
+                top = y1,
+                right = x2,
+                bottom = y2
+            )
             if (isValidBox(rect)) {
-                out.add(RawCandidate(rect, score, classId))
+                out.add(RawCandidate(rect, score, if (classId >= 0) classId else 1))
             }
         }
         return out

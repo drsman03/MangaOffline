@@ -7,6 +7,7 @@ import ai.onnxruntime.TensorInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import com.app.manga.image.ImagePreprocessor
@@ -42,6 +43,7 @@ class OnnxOcrEngine(
     private val expectedChannels: Int
     private val targetHeight: Int
     private val maxTargetWidth: Int
+    private val hasDynamicWidth: Boolean
     private val vocabulary: List<String>
 
     init {
@@ -88,11 +90,13 @@ class OnnxOcrEngine(
         } else {
             SafetyLimits.OCR_TARGET_HEIGHT_PX
         }
-        maxTargetWidth = if (shape != null && shape.size == 4 && shape[3] in 64L..1280L) {
+        val staticWidth = if (shape != null && shape.size == 4 && shape[3] in 64L..1280L) {
             shape[3].toInt()
         } else {
-            SafetyLimits.OCR_MAX_WIDTH_PX
+            null
         }
+        hasDynamicWidth = staticWidth == null
+        maxTargetWidth = staticWidth ?: SafetyLimits.OCR_MAX_WIDTH_PX
     }
 
     fun readAllRegions(
@@ -110,30 +114,49 @@ class OnnxOcrEngine(
                 padPx = SafetyLimits.CROP_PADDING_PX
             )
             val result = try {
-                val lineBitmaps = splitIntoHorizontalLines(crop)
-                if (lineBitmaps.size <= 1) {
-                    recognizeSingleCrop(activeSession, crop)
-                } else {
-                    val lineTexts = ArrayList<String>(lineBitmaps.size)
-                    var confSum = 0f
-                    var validCount = 0
-                    for (lineBmp in lineBitmaps) {
-                        try {
-                            val lineRes = recognizeSingleCrop(activeSession, lineBmp)
-                            val t = normalizeOcrText(lineRes.text)
-                            if (t.isNotEmpty()) {
-                                lineTexts.add(t)
-                                confSum += lineRes.confidence
-                                validCount++
-                            }
-                        } finally {
-                            if (lineBmp !== crop) {
-                                ImagePreprocessor.releaseBitmap(lineBmp)
-                            }
+                if (crop.height > crop.width * 1.5f) {
+                    val rotated = rotate90CounterClockwise(crop)
+                    try {
+                        recognizeSingleCrop(activeSession, rotated)
+                    } finally {
+                        if (rotated !== crop) {
+                            ImagePreprocessor.releaseBitmap(rotated)
                         }
                     }
-                    val avgConf = if (validCount > 0) confSum / validCount else 0f
-                    DecodedLine(lineTexts.joinToString(" "), avgConf)
+                } else {
+                    val lineBitmaps = splitIntoHorizontalLines(crop)
+                    if (lineBitmaps.size <= 1) {
+                        recognizeSingleCrop(activeSession, crop)
+                    } else {
+                        val rawLineTexts = ArrayList<String>(lineBitmaps.size)
+                        val lineTexts = ArrayList<String>(lineBitmaps.size)
+                        var confSum = 0f
+                        var validCount = 0
+                        for (lineBmp in lineBitmaps) {
+                            try {
+                                val lineRes = recognizeSingleCrop(activeSession, lineBmp)
+                                if (lineRes.text.isNotEmpty()) {
+                                    rawLineTexts.add(lineRes.text)
+                                }
+                                val t = normalizeOcrText(lineRes.text)
+                                if (t.isNotEmpty()) {
+                                    lineTexts.add(t)
+                                    confSum += lineRes.confidence
+                                    validCount++
+                                }
+                            } finally {
+                                if (lineBmp !== crop) {
+                                    ImagePreprocessor.releaseBitmap(lineBmp)
+                                }
+                            }
+                        }
+                        val avgConf = if (validCount > 0) confSum / validCount else 0f
+                        DecodedLine(
+                            text = lineTexts.joinToString(" "),
+                            confidence = avgConf,
+                            rawText = rawLineTexts.joinToString("\n")
+                        )
+                    }
                 }
             } finally {
                 ImagePreprocessor.releaseBitmap(crop)
@@ -146,7 +169,8 @@ class OnnxOcrEngine(
                         id = box.id,
                         rect = box.rect,
                         confidence = result.confidence,
-                        sourceText = cleanedText
+                        sourceText = cleanedText,
+                        rawText = result.rawText
                     )
                 )
             }
@@ -154,6 +178,12 @@ class OnnxOcrEngine(
         }
 
         return segments
+    }
+
+    private fun rotate90CounterClockwise(source: Bitmap): Bitmap {
+        // Sama seperti np.rot90() pada PaddleOCR: teks vertikal atas-ke-bawah menjadi kiri-ke-kanan
+        val matrix = Matrix().apply { postRotate(-90f) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
    private fun splitIntoHorizontalLines(crop: Bitmap): List<Bitmap> {
         val w = crop.width
@@ -231,10 +261,13 @@ class OnnxOcrEngine(
     ): DecodedLine {
         val prepared = resizeForRecognizer(cropBitmap)
         val buffer = try {
-            encodeCropToTensorBuffer(prepared)
+            encodeCropToTensorBuffer(
+                bitmap = prepared.bitmap,
+                validWidth = prepared.validWidth
+            )
         } finally {
-            if (prepared !== cropBitmap) {
-                ImagePreprocessor.releaseBitmap(prepared)
+            if (prepared.bitmap !== cropBitmap) {
+                ImagePreprocessor.releaseBitmap(prepared.bitmap)
             }
         }
 
@@ -242,7 +275,7 @@ class OnnxOcrEngine(
             1L,
             expectedChannels.toLong(),
             targetHeight.toLong(),
-            maxTargetWidth.toLong()
+            prepared.tensorWidth.toLong()
         )
 
         return OnnxTensor.createTensor(ortEnv, buffer, inputShape).use { tensor ->
@@ -254,49 +287,68 @@ class OnnxOcrEngine(
         }
     }
 
-    private fun resizeForRecognizer(crop: Bitmap): Bitmap {
-        val canvasBitmap = Bitmap.createBitmap(maxTargetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+    private fun resizeForRecognizer(crop: Bitmap): PreparedCrop {
+        val aspect = crop.width.toFloat() / max(1, crop.height).toFloat()
+        val desiredW = (targetHeight * aspect).roundToInt().coerceIn(1, maxTargetWidth)
+        val tensorW = if (hasDynamicWidth) desiredW.coerceAtLeast(8) else maxTargetWidth
+
+        val canvasBitmap = Bitmap.createBitmap(tensorW, targetHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(canvasBitmap)
         canvas.drawColor(Color.WHITE)
-
-        val aspect = crop.width.toFloat() / max(1, crop.height).toFloat()
-        val desiredW = (targetHeight * aspect).roundToInt().coerceIn(32, maxTargetWidth)
 
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         val srcRect = Rect(0, 0, crop.width, crop.height)
         val dstRect = Rect(0, 0, desiredW, targetHeight)
         canvas.drawBitmap(crop, srcRect, dstRect, paint)
-        return canvasBitmap
+        return PreparedCrop(
+            bitmap = canvasBitmap,
+            validWidth = desiredW,
+            tensorWidth = tensorW
+        )
     }
 
-    private fun encodeCropToTensorBuffer(bitmap: Bitmap): FloatBuffer {
+    private fun encodeCropToTensorBuffer(
+        bitmap: Bitmap,
+        validWidth: Int
+    ): FloatBuffer {
         val width = bitmap.width
         val height = bitmap.height
         val count = width * height
         val pixels = IntArray(count)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
+        // FloatBuffer.allocate diinisialisasi 0.0f sehingga area padding kanan otomatis 0.0f (standar PP-OCRv5)
         val buffer = FloatBuffer.allocate(expectedChannels * count)
+        val copyW = validWidth.coerceIn(0, width)
         if (expectedChannels == 1) {
-            for (i in 0 until count) {
-                val p = pixels[i]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val gray = (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f
-                buffer.put(i, (gray - 0.5f) / 0.5f)
+            for (y in 0 until height) {
+                val rowOffset = y * width
+                for (x in 0 until copyW) {
+                    val i = rowOffset + x
+                    val p = pixels[i]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val gray = (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f
+                    buffer.put(i, (gray - 0.5f) / 0.5f)
+                }
             }
         } else {
             val gOffset = count
-            val bOffset = count * 2
-            for (i in 0 until count) {
-                val p = pixels[i]
-                val r = ((p shr 16) and 0xFF) / 255.0f
-                val g = ((p shr 8) and 0xFF) / 255.0f
-                val b = (p and 0xFF) / 255.0f
-                buffer.put(i, (r - 0.5f) / 0.5f)
-                buffer.put(gOffset + i, (g - 0.5f) / 0.5f)
-                buffer.put(bOffset + i, (b - 0.5f) / 0.5f)
+            val rOffset = count * 2
+            // Kanal BGR dinormalisasi ke [-1, 1] dengan rumus (pixel / 255f - 0.5f) / 0.5f
+            for (y in 0 until height) {
+                val rowOffset = y * width
+                for (x in 0 until copyW) {
+                    val i = rowOffset + x
+                    val p = pixels[i]
+                    val r = ((p shr 16) and 0xFF) / 255.0f
+                    val g = ((p shr 8) and 0xFF) / 255.0f
+                    val b = (p and 0xFF) / 255.0f
+                    buffer.put(i, (b - 0.5f) / 0.5f)
+                    buffer.put(gOffset + i, (g - 0.5f) / 0.5f)
+                    buffer.put(rOffset + i, (r - 0.5f) / 0.5f)
+                }
             }
         }
 
@@ -328,17 +380,14 @@ class OnnxOcrEngine(
             return DecodedLine("", 0f)
         }
 
-        val blankShift = when {
-            vocabSize == vocabulary.size + 1 -> 1
-            vocabSize == vocabulary.size + 2 -> 1
-            else -> 1
-        }
+        // Pada CTC PP-OCRv5: indeks 0 adalah blank token, karakter kamus dimulai dari indeks 1
+        val blankShift = 1
         val extraSpaceIndex = if (vocabSize == vocabulary.size + 2) vocabSize - 1 else -1
 
-        val builder = StringBuilder()
+        // 1. Gabungkan token berulang berurutan terlebih dahulu sebelum membuang blank
+        val collapsedIndices = ArrayList<Int>(timeSteps)
+        val collapsedProbs = ArrayList<Float>(timeSteps)
         var prevIndex = -1
-        var confSum = 0f
-        var keptTokens = 0
 
         for (t in 0 until timeSteps) {
             val rowStart = t * vocabSize
@@ -358,28 +407,42 @@ class OnnxOcrEngine(
                 }
             }
 
-            if (maxIdx != 0 && maxIdx != prevIndex) {
-                val tokenText = when {
-                    maxIdx == extraSpaceIndex -> " "
-                    maxIdx - blankShift in vocabulary.indices -> vocabulary[maxIdx - blankShift]
-                    else -> ""
+            if (maxIdx != prevIndex) {
+                val prob = if (minVal >= 0f && maxVal <= 1.001f) {
+                    maxVal.coerceIn(0f, 1f)
+                } else {
+                    computeTopSoftmaxProbability(data, rowStart, vocabSize, maxVal)
                 }
-                if (tokenText.isNotEmpty()) {
-                    builder.append(tokenText)
-                    val prob = if (minVal >= 0f && maxVal <= 1.001f) {
-                        maxVal.coerceIn(0f, 1f)
-                    } else {
-                        computeTopSoftmaxProbability(data, rowStart, vocabSize, maxVal)
-                    }
-                    confSum += prob
-                    keptTokens++
-                }
+                collapsedIndices.add(maxIdx)
+                collapsedProbs.add(prob)
+                prevIndex = maxIdx
             }
-            prevIndex = maxIdx
         }
 
+        // 2. Buang blank token (indeks 0) lalu petakan indeks >= 1 ke kamus (indeks - 1)
+        val builder = StringBuilder()
+        var confSum = 0f
+        var keptTokens = 0
+
+        for (i in collapsedIndices.indices) {
+            val tokenIdx = collapsedIndices[i]
+            if (tokenIdx == 0) continue
+
+            val tokenText = when {
+                tokenIdx == extraSpaceIndex -> " "
+                tokenIdx - blankShift in vocabulary.indices -> vocabulary[tokenIdx - blankShift]
+                else -> ""
+            }
+            if (tokenText.isNotEmpty()) {
+                builder.append(tokenText)
+                confSum += collapsedProbs[i]
+                keptTokens++
+            }
+        }
+
+        val rawText = builder.toString()
         val avgConf = if (keptTokens > 0) confSum / keptTokens else 0f
-        return DecodedLine(builder.toString(), avgConf)
+        return DecodedLine(text = rawText, confidence = avgConf, rawText = rawText)
     }
 
     private fun computeTopSoftmaxProbability(
@@ -405,7 +468,7 @@ class OnnxOcrEngine(
 
     private fun parseVocabularyFile(file: File): List<String> {
         val ext = file.extension.lowercase()
-        val content = file.readText(Charsets.UTF_8)
+        val content = file.readText(Charsets.UTF_8).removePrefix("\uFEFF")
         if (content.isBlank()) return emptyList()
 
         if (ext == "json") {
@@ -446,13 +509,20 @@ class OnnxOcrEngine(
         }
 
         return content.lineSequence()
-            .map { it.trimEnd('\r') }
+            .map { it.replace("\r", "") }
             .toList()
             .dropLastWhile { it.isEmpty() }
     }
 
+    private data class PreparedCrop(
+        val bitmap: Bitmap,
+        val validWidth: Int,
+        val tensorWidth: Int
+    )
+
     private data class DecodedLine(
         val text: String,
-        val confidence: Float
+        val confidence: Float,
+        val rawText: String = text
     )
 }

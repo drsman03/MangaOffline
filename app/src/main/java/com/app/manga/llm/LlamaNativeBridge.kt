@@ -21,7 +21,8 @@ object LlamaNativeBridge {
         sessionHandle: Long,
         prompt: String,
         maxNewTokens: Int,
-        temperature: Float
+        temperature: Float,
+        repeatPenalty: Float
     ): String
 
     external fun nativeUnloadModel(sessionHandle: Long)

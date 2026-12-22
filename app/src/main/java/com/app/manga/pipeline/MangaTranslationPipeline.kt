@@ -122,6 +122,15 @@ class MangaTranslationPipeline(
                         outputFileName = "translated_latest.png"
                     )
                     val elapsed = SystemClock.elapsedRealtime() - startedAt
+                    val emptyLog = buildDiagnosticLog(
+                        imageWidth = pageWidth,
+                        imageHeight = pageHeight,
+                        detectedCount = 0,
+                        ocrCount = 0,
+                        segments = emptyList(),
+                        elapsedMs = elapsed,
+                        note = "Tidak ada balon teks terdeteksi."
+                    )
                     onProgress(
                         PipelineProgress(
                             stage = PipelineStage.COMPLETED,
@@ -136,7 +145,8 @@ class MangaTranslationPipeline(
                             imageHeight = pageHeight,
                             segments = emptyList(),
                             elapsedMs = elapsed,
-                            usedCustomFont = false
+                            usedCustomFont = false,
+                            diagnosticLog = emptyLog
                         )
                     )
                 }
@@ -181,6 +191,19 @@ class MangaTranslationPipeline(
                         outputFileName = "translated_latest.png"
                     )
                     val elapsed = SystemClock.elapsedRealtime() - startedAt
+                    val boxSummary = detectedBoxes.joinToString("\n") { b ->
+                        val r = b.rect
+                        "#${b.id} BOX=(${r.left},${r.top},${r.right},${r.bottom}) [${r.width}x${r.height}] conf=${"%.2f".format(b.confidence)} cls=${b.classId}\nOCR mentah: <kosong>"
+                    }
+                    val emptyOcrLog = buildDiagnosticLog(
+                        imageWidth = pageWidth,
+                        imageHeight = pageHeight,
+                        detectedCount = detectedBoxes.size,
+                        ocrCount = 0,
+                        segments = emptyList(),
+                        elapsedMs = elapsed,
+                        note = "Teks tidak terbaca oleh OCR.\n$boxSummary"
+                    )
                     onProgress(
                         PipelineProgress(
                             stage = PipelineStage.COMPLETED,
@@ -195,18 +218,19 @@ class MangaTranslationPipeline(
                             imageHeight = pageHeight,
                             segments = emptyList(),
                             elapsedMs = elapsed,
-                            usedCustomFont = false
+                            usedCustomFont = false,
+                            diagnosticLog = emptyOcrLog
                         )
                     )
                 }
 
-                // TAHAP 4: Load LLM (.gguf) -> Batch Translate -> unload()
+                // TAHAP 4: Load LLM (.gguf) -> Terjemahkan per balon -> unload()
                 currentCoroutineContext().ensureActive()
                 onProgress(
                     PipelineProgress(
                         stage = PipelineStage.TRANSLATING,
                         message = "Memuat LLM lokal (.gguf)...",
-                        detail = "n_ctx=${config.llmContextSize}, threads=${config.llmThreads}, temp=${config.llmTemperature}",
+                        detail = "n_ctx=${config.llmContextSize}, threads=${config.llmThreads}, temp=${config.llmTemperature}, rep=${config.llmRepeatPenalty}",
                         fraction = 0.64f
                     )
                 )
@@ -216,6 +240,7 @@ class MangaTranslationPipeline(
                     contextSize = config.llmContextSize,
                     threadCount = config.llmThreads,
                     temperature = config.llmTemperature,
+                    repeatPenalty = config.llmRepeatPenalty,
                     maxNewTokens = config.llmMaxNewTokens
                 ).use { llmEngine ->
                     llmEngine.translateAllBatched(
@@ -265,6 +290,14 @@ class MangaTranslationPipeline(
                 )
 
                 val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                val diagnosticLog = buildDiagnosticLog(
+                    imageWidth = pageWidth,
+                    imageHeight = pageHeight,
+                    detectedCount = detectedBoxes.size,
+                    ocrCount = ocrSegments.size,
+                    segments = translatedSegments,
+                    elapsedMs = elapsedMs
+                )
                 onProgress(
                     PipelineProgress(
                         stage = PipelineStage.COMPLETED,
@@ -281,7 +314,8 @@ class MangaTranslationPipeline(
                         imageHeight = pageHeight,
                         segments = translatedSegments,
                         elapsedMs = elapsedMs,
-                        usedCustomFont = renderOutcome.usedCustomFont
+                        usedCustomFont = renderOutcome.usedCustomFont,
+                        diagnosticLog = diagnosticLog
                     )
                 )
             } finally {
@@ -295,6 +329,32 @@ class MangaTranslationPipeline(
             Result.failure(t)
         }
     }
+    private fun buildDiagnosticLog(
+        imageWidth: Int,
+        imageHeight: Int,
+        detectedCount: Int,
+        ocrCount: Int,
+        segments: List<TranslatedSegment>,
+        elapsedMs: Long,
+        note: String = ""
+    ): String {
+        val sb = StringBuilder(512)
+        sb.appendLine(
+            "IMG=${imageWidth}x${imageHeight} | DET=$detectedCount | OCR=$ocrCount | SEG=${segments.size} | ${elapsedMs}ms"
+        )
+        if (note.isNotBlank()) {
+            sb.appendLine(note.trim())
+        }
+        for (seg in segments) {
+            val r = seg.rect
+            sb.appendLine("---")
+            sb.appendLine("#${seg.id} BOX=(${r.left},${r.top},${r.right},${r.bottom}) [${r.width}x${r.height}]")
+            sb.appendLine("OCR mentah: ${seg.rawOcrText.ifEmpty { "<kosong>" }}")
+            sb.appendLine("LLM mentah: ${seg.rawLlmOutput.ifEmpty { "<kosong>" }}")
+        }
+        return sb.toString().trimEnd()
+    }
+
     private fun hintReleaseMemory() {
         System.gc()
     }

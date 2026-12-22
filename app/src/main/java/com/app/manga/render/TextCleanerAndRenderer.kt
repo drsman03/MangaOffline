@@ -280,10 +280,10 @@ object TextCleanerAndRenderer {
         backgroundArgb: Int,
         typeface: Typeface
     ) {
-        val padX = max(3, (box.width * 0.06f).toInt())
-        val padY = max(3, (box.height * 0.06f).toInt())
-        val availableW = max(12, box.width - padX * 2)
-        val availableH = max(12, box.height - padY * 2)
+        val padX = max(3, (box.width * 0.08f).toInt())
+        val padY = max(3, (box.height * 0.08f).toInt())
+        val availableW = max(8, box.width - padX * 2)
+        val availableH = max(8, box.height - padY * 2)
 
         val bgLuma = 0.299f * Color.red(backgroundArgb) +
             0.587f * Color.green(backgroundArgb) +
@@ -295,19 +295,25 @@ object TextCleanerAndRenderer {
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             this.typeface = typeface
             color = textColor
-            textSize = 14f
+            textSize = 12f
         }
+
+        // Beri ruang sedikit agar outline/stroke tidak terpotong tepi kotak balon
+        val minSizePx = min(8f, max(5f, availableH * 0.40f))
+        val maxSizePx = min(40f, max(minSizePx, availableH * 0.55f))
+        val innerFitW = max(6, availableW - 2)
+        val innerFitH = max(6, availableH - 2)
 
         val fittedLayout = findBestStaticLayout(
             text = text,
             paint = textPaint,
-            maxWidth = availableW,
-            maxHeight = availableH,
-            minSizePx = 9f,
-            maxSizePx = min(40f, max(14f, box.height * 0.48f))
+            maxWidth = innerFitW,
+            maxHeight = innerFitH,
+            minSizePx = minSizePx,
+            maxSizePx = maxSizePx
         )
 
-        val drawX = box.left + padX.toFloat()
+        val drawX = box.left + padX + max(0f, (availableW - fittedLayout.width) * 0.5f)
         val drawY = box.top + padY + max(0f, (availableH - fittedLayout.height) * 0.5f)
 
         canvas.save()
@@ -318,10 +324,10 @@ object TextCleanerAndRenderer {
         val strokePaint = TextPaint(textPaint).apply {
             style = Paint.Style.STROKE
             strokeJoin = Paint.Join.ROUND
-            strokeWidth = max(2f, textPaint.textSize * 0.14f)
+            strokeWidth = max(1.5f, textPaint.textSize * 0.14f)
             color = strokeColor
         }
-        val strokeLayout = buildStaticLayout(text, strokePaint, availableW)
+        val strokeLayout = buildStaticLayout(text, strokePaint, innerFitW)
         strokeLayout.draw(canvas)
 
         fittedLayout.draw(canvas)
@@ -340,8 +346,8 @@ object TextCleanerAndRenderer {
         var high = maxSizePx
         var bestSize = minSizePx
 
-        // Binary search 8 iterasi sudah cukup presisi untuk ukuran font komik
-        repeat(8) {
+        // Binary search 10 iterasi untuk ukuran font optimal yang muat secara lebar & tinggi
+        repeat(10) {
             val mid = (low + high) * 0.5f
             paint.textSize = mid
             val probe = buildStaticLayout(text, paint, maxWidth)
@@ -354,12 +360,21 @@ object TextCleanerAndRenderer {
         }
 
         paint.textSize = bestSize
-        return buildStaticLayout(text, paint, maxWidth)
+        var layout = buildStaticLayout(text, paint, maxWidth)
+
+        // Jika teks panjang masih melebihi batas pada minSizePx, kecilkan bertahap sampai muat
+        while (bestSize > 4f && (layout.height > maxHeight || hasOverwideLine(layout, maxWidth.toFloat()))) {
+            bestSize = max(4f, bestSize - 0.5f)
+            paint.textSize = bestSize
+            layout = buildStaticLayout(text, paint, maxWidth)
+        }
+
+        return layout
     }
 
     private fun hasOverwideLine(layout: StaticLayout, maxWidth: Float): Boolean {
         for (line in 0 until layout.lineCount) {
-            if (layout.getLineWidth(line) > maxWidth + 1.5f) {
+            if (layout.getLineWidth(line) > maxWidth + 0.5f) {
                 return true
             }
         }
@@ -375,7 +390,9 @@ object TextCleanerAndRenderer {
         return StaticLayout.Builder
             .obtain(text, 0, text.length, paint, safeWidth)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setLineSpacing(0f, 1.08f)
+            .setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED)
+            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+            .setLineSpacing(0f, 1.06f)
             .setIncludePad(false)
             .build()
     }

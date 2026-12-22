@@ -23,6 +23,9 @@ constexpr int32_t kMinThreads = 1;
 constexpr int32_t kMaxThreads = 4;
 constexpr int32_t kMaxBatchSize = 256;
 constexpr float kMaxTemperature = 0.2f;
+constexpr float kMinRepeatPenalty = 1.0f;
+constexpr float kMaxRepeatPenalty = 1.5f;
+constexpr int32_t kPenaltyLastN = 64;
 constexpr int32_t kMaxOutputTokensLimit = 512;
 
 std::mutex g_backend_mutex;
@@ -32,6 +35,7 @@ struct LlamaSession {
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     const llama_vocab * vocab = nullptr;
+    std::vector<llama_token> stop_tokens;
     int32_t n_ctx = kMaxCtx;
     int32_t n_threads = kMaxThreads;
     int32_t n_batch = kMaxBatchSize;
@@ -128,7 +132,7 @@ std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const std::s
         static_cast<int32_t>(text.size()),
         tokens.data(),
         static_cast<int32_t>(tokens.size()),
-        /* add_special = */ true,
+        /* add_special = */ false,
         /* parse_special = */ true
     );
 
@@ -140,7 +144,7 @@ std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const std::s
             static_cast<int32_t>(text.size()),
             tokens.data(),
             static_cast<int32_t>(tokens.size()),
-            /* add_special = */ true,
+            /* add_special = */ false,
             /* parse_special = */ true
         );
     }
@@ -150,6 +154,35 @@ std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const std::s
     }
     tokens.resize(static_cast<size_t>(count));
     return tokens;
+}
+
+void collect_stop_token(
+    const llama_vocab * vocab,
+    const char * token_text,
+    std::vector<llama_token> & out
+) {
+    if (vocab == nullptr || token_text == nullptr) {
+        return;
+    }
+    llama_token tmp[8];
+    const int32_t count = llama_tokenize(
+        vocab,
+        token_text,
+        static_cast<int32_t>(std::strlen(token_text)),
+        tmp,
+        static_cast<int32_t>(sizeof(tmp) / sizeof(tmp[0])),
+        /* add_special = */ false,
+        /* parse_special = */ true
+    );
+    if (count == 1) {
+        if (std::find(out.begin(), out.end(), tmp[0]) == out.end()) {
+            out.push_back(tmp[0]);
+        }
+    }
+}
+
+bool is_stop_token(const LlamaSession * session, llama_token tok) {
+    return std::find(session->stop_tokens.begin(), session->stop_tokens.end(), tok) != session->stop_tokens.end();
 }
 
 void destroy_session(LlamaSession * session) {
@@ -165,6 +198,7 @@ void destroy_session(LlamaSession * session) {
         session->model = nullptr;
     }
     session->vocab = nullptr;
+    session->stop_tokens.clear();
     delete session;
     release_backend();
 }
@@ -235,6 +269,10 @@ Java_com_app_manga_llm_LlamaNativeBridge_nativeLoadModel(
         return 0L;
     }
 
+    collect_stop_token(session->vocab, "<|im_end|>", session->stop_tokens);
+    collect_stop_token(session->vocab, "<|endoftext|>", session->stop_tokens);
+    collect_stop_token(session->vocab, "<|im_start|>", session->stop_tokens);
+
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = static_cast<uint32_t>(clamped_ctx);
     ctx_params.n_batch = static_cast<uint32_t>(clamped_batch);
@@ -250,7 +288,13 @@ Java_com_app_manga_llm_LlamaNativeBridge_nativeLoadModel(
         return 0L;
     }
 
-    LOGI("Model GGUF dimuat: n_ctx=%d n_threads=%d n_batch=%d", clamped_ctx, clamped_threads, clamped_batch);
+    LOGI(
+        "Model GGUF dimuat: n_ctx=%d n_threads=%d n_batch=%d stop_tokens=%zu",
+        clamped_ctx,
+        clamped_threads,
+        clamped_batch,
+        session->stop_tokens.size()
+    );
     return reinterpret_cast<jlong>(session);
 }
 
@@ -261,7 +305,8 @@ Java_com_app_manga_llm_LlamaNativeBridge_nativeGenerate(
     jlong handle,
     jstring prompt_j,
     jint max_new_tokens_j,
-    jfloat temperature_j
+    jfloat temperature_j,
+    jfloat repeat_penalty_j
 ) {
     if (handle == 0L) {
         return env->NewStringUTF("");
@@ -277,7 +322,7 @@ Java_com_app_manga_llm_LlamaNativeBridge_nativeGenerate(
         return env->NewStringUTF("");
     }
 
-    // Bersihkan memori KV dari batch sebelumnya agar tidak melebihi batas n_ctx = 1024
+    // Bersihkan memori KV dari balon sebelumnya agar tidak melebihi batas n_ctx = 1024
     llama_memory_clear(llama_get_memory(session->ctx), true);
 
     std::vector<llama_token> prompt_tokens = tokenize_prompt(session->vocab, prompt);
@@ -315,14 +360,28 @@ Java_com_app_manga_llm_LlamaNativeBridge_nativeGenerate(
     }
 
     const float clamped_temp = std::clamp(static_cast<float>(temperature_j), 0.0f, kMaxTemperature);
+    const float clamped_repeat_penalty = std::clamp(
+        static_cast<float>(repeat_penalty_j),
+        kMinRepeatPenalty,
+        kMaxRepeatPenalty
+    );
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     llama_sampler * sampler = llama_sampler_chain_init(sparams);
 
+    // Terapkan top_k sebelum penalties agar lebih cepat di CPU Android (vocab Qwen2.5 > 150k)
+    llama_sampler_chain_add(sampler, llama_sampler_init_top_k(20));
+    if (clamped_repeat_penalty > 1.0f) {
+        const int32_t n_vocab = llama_vocab_n_tokens(session->vocab);
+        llama_sampler_chain_add(
+            sampler,
+            llama_sampler_init_penalties(n_vocab, kPenaltyLastN, clamped_repeat_penalty, 0.0f, 0.0f)
+        );
+    }
+
     if (clamped_temp <= 0.01f) {
         llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
     } else {
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(20));
         llama_sampler_chain_add(sampler, llama_sampler_init_temp(clamped_temp));
         llama_sampler_chain_add(sampler, llama_sampler_init_dist(42u));
     }
@@ -332,8 +391,9 @@ Java_com_app_manga_llm_LlamaNativeBridge_nativeGenerate(
     char piece_buffer[256];
 
     for (int32_t step = 0; step < target_new_tokens; ++step) {
+        // llama_sampler_sample otomatis memanggil llama_sampler_accept untuk riwayat penalty
         const llama_token next_tok = llama_sampler_sample(sampler, session->ctx, -1);
-        if (llama_vocab_is_eog(session->vocab, next_tok)) {
+        if (llama_vocab_is_eog(session->vocab, next_tok) || is_stop_token(session, next_tok)) {
             break;
         }
 
