@@ -12,23 +12,22 @@ import kotlin.math.ceil
 
 /**
  * Pembungkus Kotlin untuk penerjemahan batch menggunakan llama.cpp via JNI.
- * Semua batas keamanan dikunci: n_ctx <= 1024, n_threads <= 4, temperature <= 0.2.
  * WAJIB dibuat SETELAH semua sesi ONNX Runtime ditutup, dan WAJIB di-close()
  * sebelum tahap Clean & Render dimulai.
  */
 class LocalLlmEngine(
     ggufModelFile: File,
-    contextSize: Int = SafetyLimits.LLM_CONTEXT_SIZE,
+    contextSize: Int = 512,
     threadCount: Int = SafetyLimits.LLM_THREADS,
-    private val temperature: Float = SafetyLimits.LLM_TEMPERATURE,
-    private val repeatPenalty: Float = SafetyLimits.LLM_REPEAT_PENALTY,
+    private val temperature: Float = 0.45f,
+    private val repeatPenalty: Float = 1.12f,
     private val maxNewTokens: Int = SafetyLimits.LLM_MAX_NEW_TOKENS
 ) : Closeable {
 
     private val lock = Any()
-    private val lockedCtx: Int = contextSize.coerceIn(256, SafetyLimits.LLM_CONTEXT_SIZE)
+    private val lockedCtx: Int = contextSize.coerceIn(256, 512)
     private val lockedThreads: Int = threadCount.coerceIn(1, SafetyLimits.LLM_THREADS)
-    private val lockedTemp: Float = temperature.coerceIn(0.0f, SafetyLimits.LLM_MAX_TEMPERATURE)
+    private val lockedTemp: Float = temperature.coerceIn(0.0f, 0.6f)
     private val lockedRepeatPenalty: Float = repeatPenalty.coerceIn(1.0f, 1.5f)
     private val lockedMaxTokens: Int = maxNewTokens.coerceIn(64, SafetyLimits.LLM_MAX_NEW_TOKENS)
 
@@ -62,11 +61,12 @@ class LocalLlmEngine(
 
         val output = ArrayList<TranslatedSegment>(segments.size)
         var completed = 0
+        var previousTranslated: String? = null
 
-        // Terjemahkan per balon dengan prompt ChatML Qwen2.5 agar tidak tertukar/halusinasi [ID]
         for (seg in segments) {
             val rawResponse = translateSingleSegment(
                 ocrText = seg.sourceText,
+                previousContext = previousTranslated,
                 sourceLanguage = sourceLanguage,
                 targetLanguage = targetLanguage
             )
@@ -84,6 +84,7 @@ class LocalLlmEngine(
                 )
             )
 
+            previousTranslated = finalTranslated
             completed++
             onBatchDone(completed, segments.size)
         }
@@ -103,6 +104,7 @@ class LocalLlmEngine(
 
     private fun translateSingleSegment(
         ocrText: String,
+        previousContext: String?,
         sourceLanguage: OcrLanguage,
         targetLanguage: TargetLanguage
     ): String {
@@ -113,7 +115,7 @@ class LocalLlmEngine(
             nativeHandle
         }
 
-        val prompt = buildChatMlPrompt(ocrText, sourceLanguage, targetLanguage)
+        val prompt = buildChatMlPrompt(ocrText, previousContext, sourceLanguage, targetLanguage)
         val estimatedInputTokens = estimateTokenCount(prompt)
         val budgetForOutput = (lockedCtx - estimatedInputTokens - 24).coerceIn(32, lockedMaxTokens)
 
@@ -133,21 +135,46 @@ class LocalLlmEngine(
 
     private fun buildChatMlPrompt(
         ocrText: String,
+        previousContext: String?,
         sourceLanguage: OcrLanguage,
         targetLanguage: TargetLanguage
     ): String {
         val systemInstruction = if (targetLanguage == TargetLanguage.INDONESIAN) {
-            "Terjemahkan dialog manga berikut ke bahasa Indonesia yang natural dan singkat. Keluarkan hanya hasil terjemahan."
+            """
+            Kamu penerjemah komik/manga ke bahasa Indonesia lisan yang santai dan luwes.
+            Aturan wajib:
+            - DILARANG memakai kata "Anda", "Saya", "maka", "namun", "apakah", atau "tidak dapat".
+            - Gunakan "aku/kamu" atau "kau/aku" sesuai nada adegan agar pendek dan hidup.
+            - Perbaiki kata Inggris yang menempel tanpa spasi akibat OCR (contoh: PULLOUT = PULL OUT, WILLDIE = WILL DIE, EVENSO = EVEN SO).
+            - Keluarkan HANYA dialog terjemahan akhirnya tanpa penjelasan atau tanda kutip.
+
+            Contoh:
+            Input: YOU LOSE YOUR POWER NOW, YOU WILLDIE
+            Output: Kekuatanmu sudah hilang. Kau bakal mati!
+            Input: PULLOUT
+            Output: Cabut pedangmu!
+            Input: EVENSO, I STILLCAN'T BACK DOWN
+            Output: Meski begitu, aku tetap nggak bisa mundur.
+            Input: 何をしているんだ、お前！
+            Output: Ngapain sih kamu?!
+            """.trimIndent()
         } else {
             "Translate the following ${sourceLanguage.displayName} manga dialogue into natural, concise ${targetLanguage.promptName}. Output only the translation."
         }
+
         val cleanInput = ocrText.replace('\r', ' ').replace('\n', ' ').trim()
-        return buildString(256) {
+        val userPayload = if (targetLanguage == TargetLanguage.INDONESIAN && !previousContext.isNullOrBlank()) {
+            "Konteks sebelumnya: $previousContext\nTerjemahkan dialog ini: $cleanInput"
+        } else {
+            cleanInput
+        }
+
+        return buildString(512) {
             append("<|im_start|>system\n")
             append(systemInstruction)
             append("<|im_end|>\n")
             append("<|im_start|>user\n")
-            append(cleanInput)
+            append(userPayload)
             append("<|im_end|>\n")
             append("<|im_start|>assistant\n")
         }
