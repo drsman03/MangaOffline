@@ -32,9 +32,9 @@ class OnnxDetectorEngine(
     private val sessionOptions: OrtSession.SessionOptions
     private var session: OrtSession?
     private val primaryInputName: String
+    private val origTargetSizesInputName: String?
     private val inputHeight: Int
     private val inputWidth: Int
-
     init {
         if (!modelFile.exists() || modelFile.length() == 0L) {
             throw IOException("File model detektor .onnx tidak ditemukan atau kosong.")
@@ -58,11 +58,16 @@ class OnnxDetectorEngine(
         }
 
         session = createdSession
-        primaryInputName = createdSession.inputNames.firstOrNull()
+        val inputNames = createdSession.inputNames.toList()
+        primaryInputName = inputNames.firstOrNull { !it.contains("size", ignoreCase = true) }
+            ?: inputNames.firstOrNull()
             ?: run {
                 close()
                 throw IOException("Model detektor ONNX tidak memiliki node input.")
             }
+        origTargetSizesInputName = inputNames.firstOrNull {
+            it.equals("orig_target_sizes", ignoreCase = true) || it.contains("size", ignoreCase = true)
+        }
 
         val inputInfo = createdSession.inputInfo[primaryInputName]?.info as? TensorInfo
         val shape = inputInfo?.shape
@@ -96,10 +101,27 @@ class OnnxDetectorEngine(
             tensorBuffer,
             longArrayOf(1L, 3L, inputHeight.toLong(), inputWidth.toLong())
         ).use { inputTensor ->
-            activeSession.run(mapOf(primaryInputName to inputTensor)).use { outputs ->
-                val chosenTensor = selectDetectionTensor(outputs)
-                    ?: throw IOException("Model detektor tidak menghasilkan tensor kotak teks yang dikenali.")
-                parseDetectionTensor(chosenTensor, letterbox, confidenceThreshold)
+            val inputs = mutableMapOf<String, OnnxTensor>(primaryInputName to inputTensor)
+            var sizeTensor: OnnxTensor? = null
+            try {
+                if (origTargetSizesInputName != null) {
+                    val sizeBuffer = java.nio.LongBuffer.wrap(
+                        longArrayOf(inputHeight.toLong(), inputWidth.toLong())
+                    )
+                    sizeTensor = OnnxTensor.createTensor(ortEnv, sizeBuffer, longArrayOf(1L, 2L))
+                    inputs[origTargetSizesInputName] = sizeTensor
+                }
+                activeSession.run(inputs).use { outputs ->
+                    if (origTargetSizesInputName != null && outputs.size() >= 3) {
+                        parseRtDetrOutputs(outputs, letterbox, confidenceThreshold)
+                    } else {
+                        val chosenTensor = selectDetectionTensor(outputs)
+                            ?: throw IOException("Model detektor tidak menghasilkan tensor kotak teks yang dikenali.")
+                        parseDetectionTensor(chosenTensor, letterbox, confidenceThreshold)
+                    }
+                }
+            } finally {
+                sizeTensor?.close()
             }
         }
 
@@ -423,7 +445,42 @@ class OnnxDetectorEngine(
         }
         return ordered
     }
+     private fun parseRtDetrOutputs(
+        results: OrtSession.Result,
+        letterbox: LetterboxFrame,
+        confThreshold: Float
+    ): List<RawCandidate> {
+        val labelsTensor = results.get(0) as? OnnxTensor ?: return emptyList()
+        val boxesTensor = results.get(1) as? OnnxTensor ?: return emptyList()
+        val scoresTensor = results.get(2) as? OnnxTensor ?: return emptyList()
 
+        val labelsBuffer = labelsTensor.longBuffer
+        val scoresData = extractFloatData(scoresTensor)
+        val boxesData = extractFloatData(boxesTensor)
+
+        val count = minOf(scoresData.size, boxesData.size / 4)
+        val out = ArrayList<RawCandidate>()
+        for (i in 0 until count) {
+            val score = scoresData[i]
+            if (score < confThreshold) continue
+            val base = i * 4
+            val rect = letterbox.mapBoxToOriginal(
+                left = boxesData[base],
+                top = boxesData[base + 1],
+                right = boxesData[base + 2],
+                bottom = boxesData[base + 3]
+            )
+            val classId = if (labelsBuffer != null && i < labelsBuffer.remaining()) {
+                labelsBuffer.get(labelsBuffer.position() + i).toInt()
+            } else {
+                0
+            }
+            if (isValidBox(rect)) {
+                out.add(RawCandidate(rect, score, classId))
+            }
+        }
+        return out
+    }
     private data class RawCandidate(
         val rect: BoxRect,
         val confidence: Float,
