@@ -127,7 +127,7 @@ class OnnxDetectorEngine(
 
         val suppressed = applyClassAgnosticNms(
             candidates = rawCandidates,
-            iouLimit = iouThreshold,
+            iouLimit = 0.30f,
             maxKeep = SafetyLimits.MAX_DETECTED_BOXES
         )
 
@@ -460,9 +460,10 @@ class OnnxDetectorEngine(
 
         val count = minOf(scoresData.size, boxesData.size / 4)
         val out = ArrayList<RawCandidate>()
+        val minScore = max(confThreshold, 0.45f)
         for (i in 0 until count) {
             val score = scoresData[i]
-            if (score < confThreshold) continue
+            if (score < minScore) continue
             val base = i * 4
             val rect = letterbox.mapBoxToOriginal(
                 left = boxesData[base],
